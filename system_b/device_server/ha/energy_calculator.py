@@ -447,7 +447,8 @@ class InverterEnergyCalculator:
                             (data->>'pv_power_w')::float,
                             (data->>'pv_input_power_w')::float,
                             (COALESCE((data->>'pv1_power_w')::float, 0)
-                             + COALESCE((data->>'pv2_power_w')::float, 0)),
+                             + COALESCE((data->>'pv2_power_w')::float, 0)
+                             + COALESCE((data->>'pv3_power_w')::float, 0)),
                             CASE WHEN data ? 'power'
                                  THEN (data->'power'->>'pv_total_w')::float END
                         ) AS pv_w,

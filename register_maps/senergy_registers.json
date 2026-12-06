@@ -211,6 +211,45 @@
     "comment": "Deprecated: use pv2_power_w"
   },
   {
+    "id": "pv3_voltage_v",
+    "name": "PV3 Voltage",
+    "addr": 4120,
+    "type": "U16",
+    "rw": "RO",
+    "kind": "holding",
+    "size": 1,
+    "unit": "V",
+    "scale": 0.1,
+    "chunk_group": "pv3",
+    "comment": "UNVERIFIED: inferred from the PV1/PV2 layout (4112/4116 blocks); confirm against the inverter display in daylight. Own chunk_group so a 2-MPPT unit that rejects it cannot poison the PV1/PV2 read."
+  },
+  {
+    "id": "pv3_current_a",
+    "name": "PV3 Current",
+    "addr": 4121,
+    "type": "U16",
+    "rw": "RO",
+    "kind": "holding",
+    "size": 1,
+    "unit": "A",
+    "scale": 0.01,
+    "chunk_group": "pv3",
+    "comment": "UNVERIFIED: see pv3_voltage_v"
+  },
+  {
+    "id": "pv3_power_w",
+    "name": "PV3 Power",
+    "addr": 4122,
+    "type": "U32",
+    "rw": "RO",
+    "kind": "holding",
+    "size": 2,
+    "unit": "W",
+    "scale": 0.1,
+    "chunk_group": "pv3",
+    "comment": "UNVERIFIED: see pv3_voltage_v"
+  },
+  {
     "id": "inverter_temp_c",
     "name": "Inverter Temperature",
     "addr": 4124,

@@ -427,9 +427,9 @@ async def update_device_snapshot(
     if 'power_output_w' in snapshot or 'power_output' in snapshot:
         metrics_data['power_output_w'] = snapshot.get('power_output_w') or snapshot.get('power_output', 0)
     if 'pv_power_w' in snapshot or 'pv1_power_w' in snapshot:
-        pv1 = snapshot.get('pv1_power_w', 0) or 0
-        pv2 = snapshot.get('pv2_power_w', 0) or 0
-        metrics_data['pv_power_w'] = pv1 + pv2
+        metrics_data['pv_power_w'] = sum(
+            snapshot.get(f'pv{i}_power_w', 0) or 0 for i in (1, 2, 3, 4)
+        )
     if 'grid_power_w' in snapshot:
         metrics_data['grid_power_w'] = snapshot.get('grid_power_w')
     if 'load_power_w' in snapshot:
@@ -1305,16 +1305,35 @@ async def get_mppt_channels(
     channels = []
     total_power_w = 0.0
 
+    # Per-string fields may be top-level or under "raw" (System B's Redis
+    # cache keeps the full register dump there); top-level wins.
+    raw = telemetry.get("raw")
+    src = {**raw, **telemetry} if isinstance(raw, dict) else telemetry
+
+    # Inverters that report their MPPT count (e.g. Senergy register 6715)
+    # tell us how many strings are real; a 2-MPPT unit may still return
+    # zeros for PV3 registers, which shouldn't render as a dead "String 3".
+    try:
+        mppt_count = int(src.get("mppt_number") or 0)
+    except (TypeError, ValueError):
+        mppt_count = 0
+
     # Check for up to 4 MPPT channels (common in hybrid inverters)
     for i in range(1, 5):
         voltage_key = f"pv{i}_voltage_v"
         current_key = f"pv{i}_current_a"
         power_key = f"pv{i}_power_w"
 
-        if voltage_key in telemetry or power_key in telemetry:
-            voltage = telemetry.get(voltage_key, 0.0) or 0.0
-            current = telemetry.get(current_key, 0.0) or 0.0
-            power = telemetry.get(power_key, 0.0) or 0.0
+        if voltage_key in src or power_key in src:
+            voltage = src.get(voltage_key, 0.0) or 0.0
+            current = src.get(current_key, 0.0) or 0.0
+            power = src.get(power_key, 0.0) or 0.0
+
+            # Only hide a string beyond the reported count when it is also
+            # completely dead — a misreported mppt_number must never hide
+            # a string that is actually live.
+            if mppt_count and i > mppt_count and not voltage and not power:
+                continue
 
             # Determine status based on power output
             if power >= 50:  # Producing significant power
@@ -1349,7 +1368,7 @@ async def get_mppt_channels(
                 voltage_v=round(voltage, 2),
                 current_a=round(current, 2),
                 status=channel_status,
-                panel_count=telemetry.get(f"pv{i}_panel_count"),
+                panel_count=src.get(f"pv{i}_panel_count"),
                 efficiency_pct=efficiency_pct,
             ))
 

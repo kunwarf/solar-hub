@@ -283,6 +283,7 @@ class TelemetryCacheWriter:
             "pv_total_w": ["pv_power_w", "pv_power", "pv_total_power", "solar_power"],
             "pv1_w": ["pv1_power_w", "pv1_power", "pv_power_1"],
             "pv2_w": ["pv2_power_w", "pv2_power", "pv_power_2"],
+            "pv3_w": ["pv3_power_w", "pv3_power", "pv_power_3"],
             "grid_w": ["grid_power_w", "grid_power", "ac_power"],
             "load_w": ["load_power_w", "load_power", "consumption_power"],
             "battery_w": ["battery_power_w", "battery_power", "bat_power", "power"],
@@ -302,12 +303,9 @@ class TelemetryCacheWriter:
         # showing 0 W, and the Energy dashboard's power-sources graph got
         # gaps at the baseline.
         if "pv_total_w" not in power_data:
-            has_pv1 = "pv1_w" in power_data
-            has_pv2 = "pv2_w" in power_data
-            if has_pv1 or has_pv2:
-                pv1 = power_data.get("pv1_w") or 0
-                pv2 = power_data.get("pv2_w") or 0
-                power_data["pv_total_w"] = pv1 + pv2
+            string_keys = [k for k in ("pv1_w", "pv2_w", "pv3_w") if k in power_data]
+            if string_keys:
+                power_data["pv_total_w"] = sum(power_data.get(k) or 0 for k in string_keys)
 
         # Add EPS / Smart Load port power to total load when present.
         # Senergy (and similar hybrid inverters) has a secondary "Smart Load" output

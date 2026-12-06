@@ -34,6 +34,7 @@ class SenergyParser(TelemetryParser):
         # ===== PV Power =====
         ('pv1_power_w',     ('pv1_power_w',     'W',   'power')),
         ('pv2_power_w',     ('pv2_power_w',     'W',   'power')),
+        ('pv3_power_w',     ('pv3_power_w',     'W',   'power')),   # 3-MPPT models only
 
         # ===== Grid =====
         ('grid_power_w',    ('grid_w',           'W',   'power')),
@@ -141,9 +142,9 @@ class SenergyParser(TelemetryParser):
                 logger.warning(f"SenergyParser: could not convert eps_w={eps_w!r}")
 
         # ── Computed: PV total ──
-        pv1 = telemetry_data.get('pv1_power_w', 0) or 0
-        pv2 = telemetry_data.get('pv2_power_w', 0) or 0
-        pv_total = float(pv1) + float(pv2)
+        pv_total = sum(
+            float(telemetry_data.get(f'pv{i}_power_w', 0) or 0) for i in (1, 2, 3)
+        )
         if pv_total > 0:
             metrics.append(_metric('pv_total_w', pv_total, 'W', 'power'))
 

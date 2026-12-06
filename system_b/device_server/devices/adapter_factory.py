@@ -514,7 +514,14 @@ class TCPModbusAdapter:
                 size = max(1, int(reg.get("size", 1)))
             except (KeyError, ValueError, TypeError):
                 continue
-            readable.append({"reg": reg, "addr": addr, "size": size})
+            readable.append({
+                "reg": reg, "addr": addr, "size": size,
+                # Registers tagged with a chunk_group are only merged with
+                # others of the same group.  Used for registers that only
+                # some models of a protocol implement (e.g. Senergy PV3):
+                # an exception on them must not poison a neighbouring chunk.
+                "group": reg.get("chunk_group"),
+            })
 
         # Sort by address so a linear sweep can grow chunks.
         readable.sort(key=lambda r: r["addr"])
@@ -531,6 +538,7 @@ class TCPModbusAdapter:
                     "start": reg_start,
                     "end": reg_end,
                     "registers": [entry],
+                    "group": entry["group"],
                 }
                 continue
 
@@ -538,13 +546,22 @@ class TCPModbusAdapter:
             projected_end = max(current["end"], reg_end)
             projected_count = projected_end - current["start"] + 1
 
-            can_extend = gap <= self._POLL_MAX_GAP and projected_count <= self._POLL_MAX_CHUNK_SIZE
+            can_extend = (
+                gap <= self._POLL_MAX_GAP
+                and projected_count <= self._POLL_MAX_CHUNK_SIZE
+                and entry["group"] == current["group"]
+            )
             if can_extend:
                 current["end"] = projected_end
                 current["registers"].append(entry)
             else:
                 plan.append(current)
-                current = {"start": reg_start, "end": reg_end, "registers": [entry]}
+                current = {
+                    "start": reg_start,
+                    "end": reg_end,
+                    "registers": [entry],
+                    "group": entry["group"],
+                }
 
         if current is not None:
             plan.append(current)
@@ -583,9 +600,33 @@ class TCPModbusAdapter:
             self._read_plan = self._build_read_plan()
 
         for chunk in self._read_plan:
+            if chunk.get("disabled"):
+                continue
             try:
                 chunk_words = await self._read_holding_regs(chunk["start"], chunk["count"])
             except Exception as exc:
+                if chunk.get("group"):
+                    # Optional, model-specific block (e.g. Senergy PV3 on a
+                    # 2-MPPT unit).  Never fall back to per-register reads.
+                    # If the inverter definitively rejects the address
+                    # (Modbus exception 1/2/3: illegal function / address /
+                    # value), stop reading it for the rest of this
+                    # connection; a reconnect rebuilds the adapter and tries
+                    # again.  Anything else (timeout, gateway exception 11,
+                    # desync) is transient: just skip it this poll.
+                    if not self._is_unsupported_register_error(exc):
+                        continue
+                    chunk["disabled"] = True
+                    logger.info(
+                        "[MODBUS] Optional register group '%s' (start=%d count=%d) "
+                        "not supported by %s: %s — skipping it for this connection",
+                        chunk["group"],
+                        chunk["start"],
+                        chunk["count"],
+                        getattr(self.connection, "serial_number", None) or "?",
+                        exc,
+                    )
+                    continue
                 # Chunk-level failure: fall back to per-register reads
                 # for just this chunk.  Preserves the old poll() behavior
                 # of "one bad register doesn't kill the whole map".
@@ -620,7 +661,7 @@ class TCPModbusAdapter:
 
         # Log summary with key metrics
         key_metrics = []
-        for key in ["pv1_power_w", "pv2_power_w", "battery_power_w", "battery_soc_pct",
+        for key in ["pv1_power_w", "pv2_power_w", "pv3_power_w", "battery_power_w", "battery_soc_pct",
                     "grid_power_w", "load_power_w", "phase_r_watt_of_eps", "inverter_temp_c"]:
             if key in values:
                 val = values[key]
@@ -633,6 +674,23 @@ class TCPModbusAdapter:
             logger.info(f"Poll: {len(values)} regs | {' | '.join(key_metrics)}")
 
         return values
+
+    @staticmethod
+    def _is_unsupported_register_error(exc: Exception) -> bool:
+        """True if *exc* is a Modbus exception saying the register isn't there.
+
+        Codes 1 (illegal function), 2 (illegal data address) and 3 (illegal
+        data value) are permanent for a given model.  Code 11 (gateway target
+        failed to respond) and timeouts are transient and return False.
+        """
+        msg = str(exc)
+        prefix = "Modbus exception: "
+        if not msg.startswith(prefix):
+            return False
+        try:
+            return int(msg[len(prefix):].strip()) in (1, 2, 3)
+        except ValueError:
+            return False
 
     def _decode_words(self, r: Dict[str, Any], regs: List[int]) -> Any:
         """Decode register words to value."""
