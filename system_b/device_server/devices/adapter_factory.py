@@ -198,7 +198,12 @@ class TCPModbusAdapter:
                     # are up to N ghost frames stacked; drain until we
                     # hit the wanted TxID or the buffer is quiet for a
                     # short window (whichever comes first).
-                    ghost_bc = header[8]
+                    # Body length comes from the MBAP length field, NOT
+                    # header[8]: in an exception frame (fc & 0x80) byte 8
+                    # is the exception code and the frame has no body.
+                    # Reading header[8] bytes there swallowed the NEXT
+                    # real response and kept the desync going.
+                    ghost_bc = self._mbap_remaining(header)
                     if 0 < ghost_bc <= 250:
                         try:
                             await self.connection.read(ghost_bc, timeout=self.timeout)
@@ -222,8 +227,12 @@ class TCPModbusAdapter:
                             except Exception:
                                 break
                             peek_tid = struct.unpack(">H", peek[:2])[0]
-                            peek_bc = peek[8]
+                            peek_bc = self._mbap_remaining(peek)
                             if peek_tid == transaction_id:
+                                if peek[7] & 0x80:
+                                    # Our response, but it's an exception.
+                                    self._consecutive_desync = 0
+                                    raise ValueError(f"Modbus exception: {peek[8]}")
                                 # Recovered — this is our real response.
                                 # Fall through: read data and continue as
                                 # if the original read had matched.
@@ -296,6 +305,18 @@ class TCPModbusAdapter:
                     registers.append(value)
 
             return registers
+
+    @staticmethod
+    def _mbap_remaining(header: bytes) -> int:
+        """Bytes left to read after a 9-byte Modbus TCP header.
+
+        MBAP length counts unit id + PDU.  The 9-byte header already holds
+        unit id, function code and one more byte (byte count, or the
+        exception code for fc & 0x80), so the rest is ``length - 3``.
+        That is 0 for an exception frame and ``byte_count`` for a read reply.
+        """
+        length = int.from_bytes(header[4:6], "big")
+        return max(0, length - 3)
 
     async def _write_holding_u16(self, addr: int, value: int) -> None:
         """
