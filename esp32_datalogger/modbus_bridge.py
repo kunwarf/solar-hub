@@ -66,6 +66,12 @@ class ModbusBridge:
         # the cycle because the OS socket buffer is dropped along with the FD.
         self._consecutive_rtu_failures = 0
         self._rtu_failure_reconnect_threshold = 5
+        # Dead-server detection.  The server polls every ~10-20 s, so several
+        # empty keepalive windows in a row mean the TCP session is dead even
+        # though no FIN/RST arrived (hairpin NAT can drop them when the
+        # server restarts).  Without this the bridge waited forever while
+        # still reporting connected=true.
+        self._idle_windows = 0
 
         # Last time we successfully wrote bytes to the server socket.  Read
         # by the firmware watchdog (esp32_datalogger/watchdog.py) to detect
@@ -113,6 +119,7 @@ class ModbusBridge:
         """Clean up socket resources."""
         self._connected = False
         self._registered = False  # Re-register on next connect to refresh last_connected_at
+        self._idle_windows = 0
         if self.socket:
             try:
                 self.socket.close()
@@ -230,6 +237,8 @@ class ModbusBridge:
                     self.stats["last_reconnect"] = "peer_closed"
                     self._cleanup_socket()
                     continue
+
+                self._idle_windows = 0
 
                 # Parse MBAP header
                 transaction_id, protocol_id, length, unit_id = struct.unpack(
@@ -356,6 +365,16 @@ class ModbusBridge:
                 # were errno=116 because MicroPython on ESP-IDF/LwIP raises
                 # a different errno for the same POSIX condition.
                 if e.args and e.args[0] in (110, 116):
+                    self._idle_windows += 1
+                    max_idle = cfg.get("max_idle_windows", 4)
+                    if self._idle_windows < max_idle:
+                        continue
+                    print("[Bridge] No request from server for {} keepalive windows — reconnecting".format(
+                        self._idle_windows))
+                    self._idle_windows = 0
+                    self.stats["reconnects"] += 1
+                    self.stats["last_reconnect"] = "idle_timeout"
+                    self._cleanup_socket()
                     continue
                 # Log the errno so we know why we're reconnecting. Common:
                 #   32   EPIPE          — send() after peer FIN

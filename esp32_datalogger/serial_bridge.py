@@ -63,6 +63,8 @@ class SerialBridge:
         self._connected = False
         self._running = False
         self._registered = False
+        # Dead-server detection: see modbus_bridge.py (_idle_windows).
+        self._idle_windows = 0
         self._device_id = None
 
         # Last time we successfully wrote bytes to the server socket via
@@ -124,6 +126,7 @@ class SerialBridge:
     def _cleanup_socket(self):
         """Clean up socket resources."""
         self._connected = False
+        self._idle_windows = 0
         if self.socket:
             try:
                 self.socket.close()
@@ -239,6 +242,7 @@ class SerialBridge:
                     self._cleanup_socket()
                     continue
 
+                self._idle_windows = 0
                 msg_type = header[0]
                 payload_len = struct.unpack(">I", header[1:5])[0]
 
@@ -305,6 +309,13 @@ class SerialBridge:
                 # residual reconnect churn on modbus_bridge devices — same
                 # class of bug applies here.
                 if e.args and e.args[0] in (110, 116):  # ETIMEDOUT
+                    self._idle_windows += 1
+                    if self._idle_windows < cfg.get("max_idle_windows", 4):
+                        continue
+                    print("[SerialBridge] No frame from server for {} keepalive windows — reconnecting".format(
+                        self._idle_windows))
+                    self.stats["reconnects"] = self.stats.get("reconnects", 0) + 1
+                    self._cleanup_socket()
                     continue
                 self.stats["errors"] += 1
                 self._cleanup_socket()
