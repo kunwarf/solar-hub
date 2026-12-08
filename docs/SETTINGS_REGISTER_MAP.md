@@ -1,0 +1,176 @@
+# Settings redesign: design field → register map
+
+This doc maps each field on the new settings page (`D:\downloads\SettingsPage.jsx`) to the inverter registers or commands that implement it, for each inverter family.
+**Status:** research complete. The Senergy rows marked **S** must be located by a live scan before they can be written.
+
+## Sources
+
+| Tag | Source | Trust |
+|---|---|---|
+| **D** | Senergy *Modbus Protocol V4.21* (`D:\Downloads\specs\Senergy Modbus Protocol.docx`) | Official |
+| **M** | `register_maps/senergy_registers.json` (window 2/3 and 0x2168 block come from a newer doc than V4.21) | In production |
+| **P** | Same platform, public: Duracell Dura-i register dump ([HA thread, post 7](https://community.home-assistant.io/t/duracell-dura-i-g3-dura-5-battery/988204)) and [ha-solarmax-modbus](https://github.com/salmanahmadkk/ha-solarmax-modbus) | Addresses agree with D/M wherever they overlap. Meanings are inferred, never write-tested |
+| **S** | Not in any document. Found by `scan_registers` plus diffs against the vendor app (below) | Pending |
+| **Deye** | `D:\Downloads\specs\Modbus_Deye_12_KW.docx`. Powdrive's map uses this exact numbering (e.g. 133 gen port, 145 solar sell, 178/179 special functions) | Official |
+| **PI30** | `E:\backup\solar-logger\docs\protocols\PI30MAX.Communication.Protocol20210217.pdf` | Official |
+
+The oracle: the design's `INITIAL` values and the screenshots in `D:\Downloads\solarmax\` are the vendor app's reading of inverter **2630-25150020PH** (logger SH01GW93WJYX8YR0) on 2026-12-06.
+A register is **confirmed** when it reads back that value.
+
+---
+
+## Senergy
+
+### Overview / Schedule
+| Design field | Register(s) | Encoding | Src |
+|---|---|---|---|
+| Energy strategy | 0x2100 | 0 self-use, 1 feed-in, 2 time-based, 3 backup, 4 battery discharge | D |
+| Follow the schedule | **0x214C** time-based-control enable | 0/1 | P |
+| Charge/discharge window *n* times | 0x2102-0x2105 / 0x2107-0x210A / 0x210C-0x210F | hi byte hour, lo byte minute | D (n=1), M |
+| Window *n* repeats | **0x2101 / 0x2106 / 0x210B, ONE flag shared by charge *n* and discharge *n*** | 0 once, 1 every day | D, M |
+| Window power / stop SOC | 0x2168-0x217F (charge *n*: power U32 lo-word, SOC, end-V; discharge *n*: same) | W, % | M, P |
+
+### Battery
+| Design field | INITIAL | Register(s) | Encoding | Src |
+|---|---|---|---|---|
+| Never drain below | 5 | 0x211B | % | D |
+| Stop charging at | 100 | 0x2119 | % | D |
+| Stop using battery at (grid on) | 20 | **0x214A** | % | P |
+| Restart backup at | 30 | 0x211F | % | D |
+| Emergency top-up starts / stops | 10 / 20 | **0x2144 / 0x2145** (SOC mode); **0x2146 / 0x2147** (0.1 V, voltage mode) | % or 0.1 V | P |
+| Emergency top-up power | 1000 | **0x2150** | W | P |
+| Stop grid charging at | 90 | 0x2117 | % | D |
+| Charge battery from grid | on | 0x2115 | 0/1 | D |
+| Max grid charge power | 1000 | 0x2116 | W | D |
+| Max charge / discharge power | 5000 / 8000 | 0x2118 / 0x211A | W. **The limit is rated power 0x1A46, not the 5000 our map uses** | D |
+| Power grid-side appliances from battery | on | **0x2141** | 0/1 | P |
+| Battery brand | PYLON | 0x2110 | 0 none, 1 lead-acid, 2 PYLON, 3 Dyness, 4 Aobo, 5 UZ, 6 VestMoods, 7 XinYi. **No BYD in this list, so the options must come from this enum** | D |
+| BMS address | 1 | 0x2111 | | D |
+| Battery capacity | 1120 | 0x2112 | Ah | D |
+| Stop discharge / charge V | 46 / 53.2 | 0x2113 / 0x2114 | 0.1 V (lead-acid only) | D |
+| Max discharge / charge current | 210 / 210 | 0x2120 / 0x2121 | 0.01 A | D |
+| Track battery level by (SOC/Voltage) | SOC | ? | | **S**. The 0x2138-0x213B and 0x2144-0x2147 SOC/voltage pairs show the mode exists |
+| If the battery stops reporting | Trickle charge | ? | | **S** |
+| Force charge from grid now | off | ? | | **S** |
+
+### Grid & export
+| Design field | INITIAL | Register(s) | Encoding | Src |
+|---|---|---|---|---|
+| Max export power | 12000 | 0x30B9-0x30BA | U32, hi word first | D |
+| Grid power is measured by | CT sensor | 0x30B3 | 0 none, 1 external device (G2000), **2 CT**, **3 smart meter** | D |
+| Meter location | Grid side | 0x30B5 | 0 grid, 1 load. **Today's profile wrongly shows it as a toggle** | D |
+| Power flow direction | grid→inverter | 0x30B2 | 0 positive, 1 negative (scan confirms which is "grid→inverter") | D |
+| (meter type / meter address / CT ratio) | not in design | 0x30B1 / 0x30B0 / 0x30B4 | meter-type enum (CHINT DTSU666 = 2 …); CT ratio 1=1000:1 … 8=10000:1 | D |
+| Grid standard | IN (IEC61727) | **0x5101** | full table in doc; **0x000F = IND (IEC61727)** | D |
+| Meter error offset (Max. Grid Import) | 10 | ? (0x2125 read 9000 on Duracell, probably a different limit) | W | **S** |
+| Limit applies to (total/per phase) | Total power | ? | | **S**. Not 0x5104, which is derating % of rated power (10-100) |
+
+### Backup & gen port
+| Design field | INITIAL | Register(s) | Encoding | Src |
+|---|---|---|---|---|
+| Backup outlets | on | 0x211C | 0/1 | D |
+| Output voltage | 230 | **0x211D** | 0.1 V; 200/220/230/240 | D |
+| Output frequency | 50 | **0x211E** | 0.01 Hz; 50/60 | D |
+| Highest / lowest allowed voltage | 264 / 176 | ? Candidates 0x5004 / 0x5005 (D: grid-voltage level-1 high/low limit, 0.1 V) | 0.1 V | **S**. The scan shows whether 2640/1760 sit there |
+| Gen port is used for | Smart load | candidate **0x2122** | enum unknown | P → **S** |
+| Turn on / off at battery % | 100 / 80 | candidates **0x2138 / 0x2139** (SOC), 0x213A / 0x213B (V). Duracell read the pair {80, 100} | % | P → **S** |
+| Solar needed to run it | 500 | ? | W | **S** |
+| Keep on whenever grid is available | off | ? | | **S** |
+| (supported at all?) | | 0x1A5A production type: 3 = hybrid **with** smart load | RO | D |
+
+### Connection
+| Design field | Register(s) | Note | Src |
+|---|---|---|---|
+| RS485 address | 0x303E | 1-247. **Changing it breaks our own ESP32 polling. Show as danger** | D |
+| Wi-Fi SSID / password, LAN, DNS | dongle block 0x3060 / 0x3070 / 0x30C0-0x310F | Belongs to the vendor dongle; plaintext password. **Read-only display; never write** | P |
+| Terminal resistor | ? | | **S** |
+
+### Device
+| Design field | Register(s) | Encoding | Src |
+|---|---|---|---|
+| Inverter power | 0x6001 | 0 on, 1 shut down | D |
+| Inverter clock / Sync now | **0x3000-0x3003, one 0x10 write of 4 registers** | year; month<<8\|day; hour<<8\|min; sec<<8 | D |
+| Buzzer, After an overload, Start on solar alone, DRM, Solar string wiring, Dry contact | ? | | **S**. Likely in the 0x2123-0x2137 / 0x2142 / 0x214B-0x215F gaps or the 0x5100 feature block (which holds islanding 0x510E and PV string detection 0x5111) |
+
+Extra documented settings that are not in the design and are installer-only: soft-start 0x5000, reconnect time 0x5001, derating % 0x5104, islanding 0x510E, reactive power 0x5030+.
+
+---
+
+## Locating the **S** registers (read-only)
+
+New diagnostic command `scan_registers` (System B, never writes). Insert it into `solar_hub_telemetry.device_commands`:
+
+```sql
+INSERT INTO device_commands (id, device_id, site_id, device_serial, command_type, command_params,
+                             status, created_at, retry_count, max_retries, priority)
+SELECT gen_random_uuid(), device_id, site_id, device_serial, 'scan_registers',
+       '{"ranges": [[6720,48],[8448,256],[12288,96],[12416,128],[20480,288],[24576,32]]}'::jsonb,
+       'pending', now(), 0, 0, 5
+FROM device_commands
+WHERE command_type = 'query_settings' AND device_serial IN ('SH01GW93WJYX8YR0','2630-25150020PH')
+ORDER BY created_at DESC LIMIT 1
+RETURNING id;
+```
+The ranges are 0x1A40+48, 0x2100-0x21FF, 0x3000-0x305F, 0x3080-0x30FF, 0x5000-0x511F and 0x6000-0x601F: 848 registers.
+They skip 0x3060-0x307F so the Wi-Fi password never lands in the DB.
+The result goes to `result->'settings'->'registers'`.
+
+Diff two scans:
+```sql
+SELECT a.key, a.value AS before, b.value AS after
+FROM jsonb_each((SELECT result->'settings'->'registers' FROM device_commands WHERE id = :before)) a
+JOIN jsonb_each((SELECT result->'settings'->'registers' FROM device_commands WHERE id = :after))  b USING (key)
+WHERE a.value <> b.value ORDER BY a.key;
+```
+
+Procedure:
+1. Scan once and match every value against INITIAL.
+2. For each remaining **S** field, change it in the vendor app, scan, diff, then change it back.
+   - Toggle fields need one change per scan.
+   - Numeric fields can share a scan if each gets a distinctive new value (e.g. smart-load min PV 500→700 and max import 10→37 together).
+
+Some registers will change by themselves between scans (time, energy counters); ignore those.
+
+---
+
+## Powdrive (Deye numbering, `Modbus_Deye_12_KW.docx`)
+Most fields are already in `powdrive_registers.json`. The ones the design needs and the map lacks:
+
+| Design field | Register | Encoding |
+|---|---|---|
+| Buzzer | 228 (comm-board function) bits 2-3 | 2-bit control: 10 off, 11 on (bits 0-1 clock sync, 4-5 AM/PM) |
+| Keep smart load on with grid ("On Grid always on") | 178 bits 6-7 | 2-bit pair: 10 off / 11 on (00/01 = no change). Other pairs: 0-1 micro-inverter export cutoff, 2-3 gen peak-shave, 4-5 grid peak-shave, 8-9 external relay, 10-11 lithium-loss fault |
+| If the battery stops reporting | 178 bits 10-11 (report lithium-loss fault) | closest Deye equivalent |
+| Force off-grid / CT direction auto-check | 179 bits 2-3 / 0-1 | 10 off / 11 on |
+| Grid power measured by | 344 bit 0 | 0 CT, 1 meter |
+| CT ratio / meter CT ratio | 347 / 348 | 30 = 30:1 |
+| Island protection | 83 | 0/1 |
+| Reconnect time | 180 | 10-300 s |
+| Smart-load open delay | 192 | 1-120 min |
+| Force gen as load | 132 | 0/1 (needs 133 = smart load) |
+| Clock | 62-64 | packed bytes, year base 2000 |
+| Parallel | 336 / 337 | |
+| Modbus address | 1 | RO on Deye |
+
+Already mapped: gen port 133, smart-load on/off SOC/V 134-137, solar sell 145, export 143, grid standard 182, battery mode V/SOC 111, shutdown/restart/low % and V 115-120, TOU 146-177, grid V/F limits 185-188.
+There is no register for DRM, dry contact or terminal resistor; Deye exposes dry contact only as a status bit.
+
+## Voltronic (PI30 / PI30MAX serial commands)
+| Design field | Command |
+|---|---|
+| Energy strategy | `POP00/01/02` (utility / solar / SBU) |
+| Charge source | `PCP01/02/03` (solar first / solar+utility / solar only); `PPCPmNN` for parallel |
+| Never drain below | `PSDVnn.n` (cut-off V) |
+| Recharge / re-discharge points | `PBCVnn.n` / `PBDVnn.n` |
+| Max charge current / max grid charge current / max discharge current | `MNCHGCmnnn` / `MUCHGCmnn` / `PBATMAXDISCnnn` |
+| Battery type | `PBTnn` (00 AGM, 01 flooded, 02 user, 03 Pylontech, 04 Shinheung, 05 Weco, 06 Soltaro, 07 BAK, 08 Lib, 09 Lic) |
+| CV / float voltage, CV time | `PCVVnn.n`, `PBFTnn.n`, `PCVTnnn` |
+| Output voltage / frequency | `Vnnn` / `F50`/`F60` |
+| Grid input range | `PGR00/01` (appliance / UPS) |
+| Buzzer, After an overload, over-temp restart, overload bypass, backlight, alarm on source loss, fault record | `PE`/`PD` + `a`, `u`, `v`, `b`, `x`, `y`, `z` |
+| Charge/discharge on/off (≈ force charge) | `PBATCDabc` |
+| Clock | `DATyymmddhhmmss` |
+| Output mode / parallel | `POPMnn` |
+| Equalisation | `PBEQE/T/P/V/OT/A` |
+
+Grid export, meter, CT, smart load, TOU windows and Wi-Fi don't exist on these units, so those design fields are hidden for Voltronic (not just disabled).

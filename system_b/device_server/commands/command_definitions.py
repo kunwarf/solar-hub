@@ -58,6 +58,18 @@ INVERTER_COMMANDS: Dict[str, Dict[str, Any]] = {
         "description": "Update device settings (reads current values, modifies changed, writes changed only)",
         "supports_rollback": True,  # Rollback on write failure
     },
+    # Diagnostic, READ-ONLY.  Reads raw holding registers by address so that
+    # undocumented setting registers can be located by comparing against the
+    # vendor app (scan → change one setting in the app → scan → diff).
+    # params: {"ranges": [[start, count], ...]}; result.settings = {"0xADDR": raw}.
+    # Never writes.  Not exposed in the UI; inserted into device_commands by an admin.
+    "scan_registers": {
+        "operation": "scan_range",
+        "param": "ranges",
+        "param_type": "list",
+        "max_registers": 1024,
+        "description": "Read raw holding registers by address range (diagnostic, read-only)",
+    },
     "set_power_limit": {
         "register": 40001,
         "size": 1,

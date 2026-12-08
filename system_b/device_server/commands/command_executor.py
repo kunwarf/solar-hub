@@ -319,6 +319,10 @@ class ModbusCommandExecutor:
                     error=None,
                 )
 
+            # Diagnostic raw scan (read-only): see "scan_registers" definition.
+            if cmd_def.get("operation") == "scan_range":
+                return await self._scan_ranges(adapter, device_state, command_type, cmd_def, params)
+
             # Handle read_all_configurable operations (query ALL RW registers)
             if cmd_def.get("operation") == "read_all_configurable":
                 logger.info(f"[COMMAND_EXECUTOR] Executing read_all_configurable operation for {command_type}")
@@ -917,6 +921,65 @@ class ModbusCommandExecutor:
                 device_id=device_state.device_id,
                 error=str(e),
             )
+
+    _SCAN_BLOCK = 16
+
+    async def _scan_ranges(self, adapter, device_state, command_type, cmd_def, params) -> CommandResult:
+        """Read raw holding registers over address ranges (never writes).
+
+        Reads in blocks of 16; a block that fails is retried one register at a
+        time so a single unsupported address does not hide its neighbours.
+        Unreadable addresses are reported in ``errors``, not as values.
+        """
+        def fail(msg):
+            return CommandResult(success=False, command_type=command_type,
+                                 device_id=device_state.device_id, error=msg)
+
+        ranges = params.get(cmd_def.get("param", "ranges"))
+        try:
+            ranges = [(int(s), int(c)) for s, c in ranges]
+        except (TypeError, ValueError):
+            return fail("ranges must be a list of [start, count] pairs")
+        if any(s < 0 or c < 1 or s + c > 0x10000 for s, c in ranges):
+            return fail("each range needs start >= 0, count >= 1, end <= 0xFFFF")
+        total = sum(c for _, c in ranges)
+        limit = cmd_def.get("max_registers", 1024)
+        if total > limit:
+            return fail(f"{total} registers requested; limit is {limit}")
+        if not hasattr(adapter, "_read_holding_regs"):
+            return fail("device adapter does not support raw register reads")
+
+        values: Dict[str, int] = {}
+        errors: Dict[str, str] = {}
+        for start, count in ranges:
+            for blk in range(start, start + count, self._SCAN_BLOCK):
+                n = min(self._SCAN_BLOCK, start + count - blk)
+                try:
+                    regs = await adapter._read_holding_regs(blk, n)
+                    for i, v in enumerate(regs or []):
+                        values[f"0x{blk + i:04X}"] = int(v)
+                    continue
+                except Exception:
+                    pass
+                for a in range(blk, blk + n):
+                    try:
+                        regs = await adapter._read_holding_regs(a, 1)
+                        if regs:
+                            values[f"0x{a:04X}"] = int(regs[0])
+                    except Exception as e:  # unsupported address, timeout, ...
+                        errors[f"0x{a:04X}"] = str(e)[:80]
+
+        logger.info(
+            "[COMMAND_EXECUTOR] scan_registers on %s: %d read, %d unreadable",
+            device_state.serial_number, len(values), len(errors),
+        )
+        return CommandResult(
+            success=bool(values),
+            command_type=command_type,
+            device_id=device_state.device_id,
+            settings={"registers": values, "errors": errors},
+            error=None if values else "no register could be read",
+        )
 
     async def execute_command(
         self,
