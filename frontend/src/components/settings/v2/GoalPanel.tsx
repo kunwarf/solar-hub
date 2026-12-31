@@ -14,6 +14,7 @@ import type { UseDeviceSettingsV2Return } from "@/hooks/useDeviceSettingsV2";
 import type { DeviceProfile } from "./profiles/types";
 import { Button, UnreadNotice } from "./primitives";
 import { ReviewDialog } from "./ReviewDialog";
+import { HighestDemand, UsualDay } from "./PlanBackground";
 import { describeFailure } from "./describeFailure";
 import { findField, formatValue } from "./settingValue";
 
@@ -120,6 +121,11 @@ export function GoalPanel({
     }
   };
 
+  const correct = async (cycleStart: string, kw: number | null) => {
+    await deviceCommandsService.correctHighestDemand(deviceId, cycleStart, kw);
+    await plan.refetch();
+  };
+
   return (
     <section
       aria-label="Your goal"
@@ -204,6 +210,7 @@ export function GoalPanel({
             locked={hook.lockedKeys}
             readOnly={readOnly}
             onRelease={release}
+            onCorrect={correct}
           >
             {readOnly ? null : !canSend ? (
               <p className="rounded-xl bg-zinc-100 dark:bg-zinc-800 px-4 py-3 text-[13.5px]">
@@ -261,6 +268,7 @@ function PlanView({
   locked,
   readOnly,
   onRelease,
+  onCorrect,
   children,
 }: {
   plan: GoalPlan;
@@ -269,6 +277,7 @@ function PlanView({
   locked: Set<string>;
   readOnly?: boolean;
   onRelease: (group: string) => void;
+  onCorrect: (cycleStart: string, kw: number | null) => Promise<void>;
   children: React.ReactNode;
 }) {
   const level = LEVEL[plan.level];
@@ -387,6 +396,9 @@ function PlanView({
           {plan.notes.map((n) => <li key={n}>{n}</li>)}
         </ul>
       )}
+
+      <HighestDemand demand={plan.demand} readOnly={readOnly} onCorrect={onCorrect} />
+      <UsualDay usual={plan.usual} />
 
       <details className="text-[13.5px]">
         <summary className="cursor-pointer font-medium">Why this plan</summary>

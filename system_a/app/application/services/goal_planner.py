@@ -18,6 +18,7 @@ DAY_START, HORIZON = 6, 34
 SLOTS = int((HORIZON - DAY_START) / STEP)
 EFFICIENCY = 0.95           # one way
 SPARE = 1.2                 # 20 % more than the average night needs
+MIN_BILLED = .25            # share of the sanctioned load that is billed as demand anyway
 PEAK = (18, 22)             # hours when power costs most
 FOREVER = 99.0              # "until the sun returns"
 _EPS = 1e-9
@@ -305,7 +306,7 @@ def make_plan(home: Home, goal: str, save_for_peak: bool = False, fixed: Fixed =
                    f"{clock(PEAK[0])}, when power costs most.")
 
     poor = _simulate(home, setup, home.pv_low)
-    ceiling = max(home.demand_kw, home.limit_kw * .25, poor.demand_kw)
+    ceiling = max(home.demand_kw, home.limit_kw * MIN_BILLED, poor.demand_kw)
     windows, too_low, over = _grid_charging(home, setup, need, sun, poor, ceiling, fixed)
     setup = replace(setup, windows=windows)
     day = _simulate(home, setup, home.pv)
@@ -334,6 +335,13 @@ def make_plan(home: Home, goal: str, save_for_peak: bool = False, fixed: Fixed =
         hours_now=_runs_for(home, home.soc / 100 * home.battery_kwh, begin, floor),
         weakest=_weakest(home, day, floor), ceiling_kw=ceiling, too_low=too_low, over_ceiling=over,
     )
+
+
+def with_fast_charging(home: Home, plan: Plan) -> Day:
+    """The same day if the charging times ran at full speed."""
+    fast = min(plan.setup.charge_w, home.battery_kw * 1000)
+    windows = tuple(replace(w, watts=int(fast)) for w in plan.windows)
+    return _simulate(home, replace(plan.setup, windows=windows), home.pv)
 
 
 def _grid_charging(home, setup, need, sun, poor, ceiling, fixed) -> Tuple[Tuple[Window, ...], bool, bool]:

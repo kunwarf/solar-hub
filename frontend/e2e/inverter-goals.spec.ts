@@ -146,3 +146,40 @@ test('Phone: a viewer sees the plan but cannot approve or release', async ({ pag
     expect(r.status(), path).toBe(403);
   }
 });
+
+test('The highest demand is shown and can be corrected from the bill', async ({ page, request }, info) => {
+  const seen = record(page);
+  await login(page, request);
+  await pick(page, VOLTRONIC, /Make the battery last/);
+  await expect(plan(page)).toBeVisible({ timeout: 45_000 });
+  await expect(panel(page).getByRole('heading', { name: 'Highest demand on this bill' })).toBeVisible();
+  await expect(panel(page).getByText('Highest so far, measured by us')).toBeVisible();
+  await expect(panel(page).getByRole('heading', { name: /^Usual home use on a \w+day$/ })).toBeVisible();
+
+  await panel(page).getByRole('button', { name: 'Correct from my bill' }).click();
+  const dialog = page.getByRole('alertdialog');
+  const input = dialog.getByRole('spinbutton', { name: /Highest demand on the bill/ });
+  await input.fill('500');
+  await expect(dialog.getByRole('button', { name: 'Use this number' })).toBeDisabled();
+  await input.fill('3.4');
+  await page.screenshot({ path: info.outputPath('correct.png'), animations: 'disabled' });
+  await dialog.getByRole('button', { name: 'Use this number' }).click();
+  await expect(panel(page).getByText('Highest so far, from your bill')).toBeVisible({ timeout: 20_000 });
+  await panel(page).screenshot({ path: info.outputPath('corrected.png') });
+
+  await panel(page).getByRole('button', { name: 'Correct from my bill' }).click();
+  await dialog.getByRole('button', { name: 'Use the measured value' }).click();
+  await expect(panel(page).getByText('Highest so far, measured by us')).toBeVisible({ timeout: 20_000 });
+  expect(seen.sent).toEqual([]);
+  expect(seen.errors).toEqual([]);
+});
+
+test('A viewer cannot correct the highest demand', async ({ request }) => {
+  const { tokens } = await (await request.post(`${API}/auth/login`, {
+    data: { email: env.SETTINGS_E2E_VIEWER, password: env.SETTINGS_E2E_PASSWORD },
+  })).json();
+  const r = await request.put(`${API}/devices/${VOLTRONIC}/highest-demand`, {
+    headers: { Authorization: `Bearer ${tokens.access_token}` }, data: { kw: 1 },
+  });
+  expect(r.status()).toBe(403);
+});

@@ -462,6 +462,52 @@ class TelemetryRepository:
 
         return aggregates
 
+    async def get_import_demand(
+        self,
+        site_id: UUID,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> Dict[str, Any]:
+        """
+        The highest average import of a site over any 30 minutes in a row, in
+        steps of 5 minutes.  Import and export of the site's inverters are
+        added first, as the meter sees them.  Half hours with missing
+        readings are left out, so the value is never made up.
+        """
+        result = await self._session.execute(
+            text("""
+                WITH device AS (
+                    SELECT time_bucket('5 minutes', time) AS bucket, device_id, AVG(metric_value) AS watts
+                    FROM telemetry_raw
+                    WHERE site_id = :site_id
+                      AND metric_name IN ('grid_w', 'grid_power_w')
+                      AND metric_value IS NOT NULL
+                      AND time >= :start_time
+                      AND time < time_bucket('5 minutes', CAST(:end_time AS timestamptz))
+                    GROUP BY 1, 2
+                ),
+                site AS (SELECT bucket, SUM(watts) AS watts FROM device GROUP BY bucket),
+                half_hour AS (
+                    SELECT bucket, AVG(watts) OVER w AS watts, COUNT(*) OVER w AS parts
+                    FROM site
+                    WINDOW w AS (ORDER BY bucket RANGE BETWEEN INTERVAL '25 minutes' PRECEDING AND CURRENT ROW)
+                )
+                SELECT GREATEST(watts, 0) / 1000 AS demand_kw, bucket + INTERVAL '5 minutes' AS ended_at,
+                       (SELECT MIN(bucket) FROM site) AS measured_from
+                FROM half_hour
+                WHERE parts = 6
+                ORDER BY watts DESC, bucket
+                LIMIT 1
+            """),
+            {"site_id": site_id, "start_time": start_time, "end_time": end_time},
+        )
+        row = result.first()
+        return {
+            "demand_kw": row.demand_kw if row else None,
+            "ended_at": row.ended_at if row else None,
+            "measured_from": row.measured_from if row else None,
+        }
+
     async def get_hourly_averages(
         self,
         device_id: UUID,

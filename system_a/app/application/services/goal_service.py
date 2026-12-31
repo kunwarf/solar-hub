@@ -13,11 +13,12 @@ from zoneinfo import ZoneInfo
 
 from ...infrastructure.external.system_b_client import SystemBClient, SystemBClientError
 from . import goal_settings as gs
-from .goal_planner import DAY_START, FOREVER, GOALS, HORIZON, SLOTS, STEP, Home, clock, hour_of, make_plan, timeline
+from .goal_planner import DAY_START, FOREVER, GOALS, HORIZON, MIN_BILLED, SLOTS, STEP, Home, clock, hour_of, make_plan, timeline, with_fast_charging
 
 logger = logging.getLogger(__name__)
 
-HISTORY_DAYS = 14
+HISTORY_DAYS = 14           # solar changes with the season
+LOAD_DAYS = 56              # eight of each weekday
 MIN_DAYS = 3                # below this a typical day is used
 SUGGESTION_DAYS = 14
 STALE_AFTER = 600           # seconds; the plan needs the battery level of now
@@ -33,8 +34,8 @@ class GoalError(Exception):
 
 @dataclass
 class DayProfile:
-    """Average kW for each hour of the day."""
-    load: List[float]
+    """Average kW for each hour of the day; the home use for each weekday (Monday first)."""
+    load: List[List[float]]
     pv: List[float]
     pv_low: List[float]
     days: int
@@ -45,14 +46,16 @@ def _typical(pv_kw: float, kwh: float) -> DayProfile:
            for h in range(24)]
     load = [x * kwh / sum(use) for x in use]
     pv = [pv_kw * .8 * math.sin(math.pi * (h + .5 - 6) / 12.5) ** 1.3 * .6 if 6 <= h < 18 else 0.0 for h in range(24)]
-    return DayProfile(load, pv, [x * .5 for x in pv], 0)
+    return DayProfile([load] * 7, pv, [x * .5 for x in pv], 0)
 
 
 def profile_from(load: List[Tuple[datetime, float]], pv: List[Tuple[datetime, float]], pv_kw: float,
                  kwh: float = TYPICAL_KWH) -> DayProfile:
     """
     The typical day from hourly averages in kW (local time).  Solar of a poor
-    day is what three out of four days reach.
+    day is what three out of four days reach.  After two weeks home use is
+    learned for each weekday: the more of that weekday were seen, the more it
+    counts against the average of all days.
     """
     typical = _typical(pv_kw, kwh)
     days = len({t.date() for t, _ in load})
@@ -67,17 +70,28 @@ def profile_from(load: List[Tuple[datetime, float]], pv: List[Tuple[datetime, fl
 
     expected = by_hour(pv, median, typical.pv)
     low = by_hour(pv, lambda v: sorted(v)[(len(v) - 1) // 4], typical.pv_low)
-    return DayProfile(by_hour(load, median, typical.load), expected,
-                      [min(a, b * .75) for a, b in zip(low, expected)], min(days, HISTORY_DAYS))
+    every = by_hour(load, median, typical.load[0])
+    weekdays = [every] * 7
+    if days >= HISTORY_DAYS:
+        seen: Dict[Tuple[int, int], List[float]] = {}
+        for t, value in load:
+            seen.setdefault((t.weekday(), t.hour), []).append(max(0.0, value))
+        weekdays = [[(median(own) * len(own) + every[h] * 2) / (len(own) + 2)
+                     if (own := seen.get((d, h))) else every[h] for h in range(24)] for d in range(7)]
+    return DayProfile(weekdays, expected, [min(a, b * .75) for a, b in zip(low, expected)], days)
 
 
 async def read_profile(system_b: SystemBClient, device_id: UUID, now: datetime, pv_kw: float, kwh: float) -> DayProfile:
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
+    def averages(metrics: Tuple[str, ...], days: int):
+        return system_b.get_hourly_averages(
+            device_id, list(metrics), (today - timedelta(days=days)).astimezone(timezone.utc),
+            today.astimezone(timezone.utc))
+
     try:
-        hours = await system_b.get_hourly_averages(
-            device_id, [*LOAD_METRICS, *PV_METRICS],
-            (today - timedelta(days=HISTORY_DAYS)).astimezone(timezone.utc), today.astimezone(timezone.utc))
+        used, made = await asyncio.gather(averages(LOAD_METRICS, LOAD_DAYS), averages(PV_METRICS, HISTORY_DAYS))
+        hours = {**used, **made}
     except SystemBClientError as e:
         logger.warning("No history for the goal plan of %s: %s", device_id, e)
         hours = {}
@@ -133,11 +147,36 @@ def _own_share(day, home: Home) -> int:
     return round(100 * min(1.0, max(0.0, 1 - (max(0.0, day.bought - kept) + day.missing) / used)))
 
 
+def _demand(plan, demand: Dict[str, Any], home: Home, share: int, limit_w: Optional[int]) -> Dict[str, Any]:
+    """What the plan does to the highest demand of this bill, for the whole site."""
+    today, ceiling = plan.day.demand_kw * share, plan.ceiling_kw * share
+    highest = demand.get("kw")
+    billed_anyway = home.limit_kw * MIN_BILLED * share
+    if highest is not None and today <= highest + .05:
+        text = (f"Today adds no new peak. The plan stays at or under {highest:.1f} kW, and going up to a level you "
+                "already reached costs nothing extra.")
+    elif plan.over_ceiling:
+        text = (f"Today raises it to {today:.1f} kW. Staying ready for an outage comes first. "
+                "This is the smallest increase the plan could find.")
+    elif limit_w and today <= billed_anyway + .05:
+        text = (f"Today reaches {today:.1f} kW, at no extra cost. Your provider bills at least {billed_anyway:.1f} kW "
+                "anyway, a quarter of the sanctioned load.")
+    else:
+        text = (f"Today can reach {today:.1f} kW. Charging the battery is kept under {ceiling:.1f} kW, "
+                "which the home’s own use reaches anyway.")
+    fast = None
+    if plan.windows:
+        fast = with_fast_charging(home, plan).demand_kw * share
+    return {**demand, "today_kw": round(today, 1), "ceiling_kw": round(ceiling, 1), "text": text,
+            "full_speed_kw": round(fast, 1) if fast and fast > today + .05 else None,
+            "limit_kw": round(limit_w * share / 1000, 1) if limit_w else None}
+
+
 async def preview(
     *, device, site, site_inverters: int, family: str, goal: str, save_for_peak: bool,
     values: Dict[str, Any], stored, last_writes: Dict[str, Dict[str, Any]],
     telemetry: Optional[Dict[str, Any]], prediction, system_b: SystemBClient,
-    now: Optional[datetime] = None,
+    demand: Optional[Dict[str, Any]] = None, now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """The plan for the rest of today, in words and as settings.  Sends nothing."""
     now = now or datetime.now(ZoneInfo(site.timezone or "Asia/Karachi"))
@@ -192,11 +231,12 @@ async def preview(
     hours = [hour_of(i) for i in range(SLOTS)]
     home = Home(
         soc=soc, battery_kwh=battery_kwh, start=start,
-        load=[max(.05, profile.load[int(t) % 24]) for t in hours],
+        load=[max(.05, profile.load[(now.weekday() + int(t) // 24 - int(start) // 24) % 7][int(t) % 24]) for t in hours],
         pv=[(profile.pv if t < 30 else profile.pv_low)[int(t) % 24] for t in hours],
         pv_low=[profile.pv_low[int(t) % 24] for t in hours],
         outages=expected_outages(prediction, start),
         limit_kw=limit_kw, export_kw=export_kw, battery_kw=inverter_kw,
+        demand_kw=((demand or {}).get("kw") or 0) / share,
     )
     plan = await asyncio.to_thread(make_plan, home, goal, save_for_peak, current.limits(start))
 
@@ -265,6 +305,9 @@ async def preview(
             "without": {"self_sufficiency": _own_share(plan.without, home),
                         "bought_kwh": round(plan.without.bought, 1), "unused_kwh": round(plan.without.unused, 1)},
         },
+        "demand": _demand(plan, demand or {}, home, share, limit_w),
+        "usual": {"weekday": now.strftime("%A"), "by_weekday": profile.days >= HISTORY_DAYS,
+                  "load_kw": [round(x, 2) for x in profile.load[now.weekday()]]},
         "why": plan.why, "notes": notes, "changes": changes,
         "fixed": [{"group": g, "keys": [x["key"] for x in items],
                    "by": "device" if any(x["by"] == "device" for x in items) else "user"}

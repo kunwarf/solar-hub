@@ -100,6 +100,19 @@ export interface GoalFacts {
   unused_kwh: number;
 }
 
+/** Highest average import over 30 minutes (MDI) of one bill. */
+export interface BillDemand {
+  /** First day of the bill */
+  cycle_start: string;
+  /** The value that counts: from the bill if corrected, else measured */
+  kw: number | null;
+  measured_kw: number | null;
+  measured_at: string | null;
+  /** Oldest reading that was looked at */
+  measured_from: string | null;
+  corrected: boolean;
+}
+
 export interface GoalPlan {
   goal: GoalId;
   goal_name: string;
@@ -112,6 +125,17 @@ export interface GoalPlan {
   weakest_at: string | null;
   timeline: { kind: string; start: string; end: string; title: string; text: string }[];
   facts: GoalFacts & { without: GoalFacts };
+  demand: BillDemand & {
+    today_kw: number;
+    ceiling_kw: number;
+    /** If the charging times ran at full speed; null when that makes no difference */
+    full_speed_kw: number | null;
+    limit_kw: number | null;
+    text: string;
+    earlier: BillDemand[];
+  };
+  /** Usual home use for each hour of today */
+  usual: { weekday: string; by_weekday: boolean; load_kw: number[] };
   why: string[];
   notes: string[];
   changes: { group: string; text: string; by: 'goal' | 'site'; settings: Record<string, any> }[];
@@ -288,6 +312,11 @@ class DeviceCommandsService {
       reason: plan.reason,
     });
     return response.data;
+  }
+
+  /** Correct the highest demand from a bill; null returns to the measured value */
+  async correctHighestDemand(deviceId: string, cycleStart: string, kw: number | null): Promise<void> {
+    await apiClient.put(`/devices/${deviceId}/highest-demand`, { cycle_start: cycleStart, kw });
   }
 
   /** Let the goal decide about these settings again */

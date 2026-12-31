@@ -70,6 +70,8 @@ class UnitOfWork(ABC):
     mqtt_integration_devices: MqttIntegrationDeviceRepository
     # Goals of inverters
     inverter_goals: "SQLAlchemyInverterGoalRepository"
+    # Highest 30-minute demand of each bill
+    site_demands: "SQLAlchemySiteDemandRepository"
 
     async def __aenter__(self) -> 'UnitOfWork':
         """Enter the context manager."""

@@ -28,9 +28,9 @@ async def test_solar_inputs_are_added_and_a_poor_day_is_lower():
     sun = _hours(8, lambda day, hour: (400 if day % 4 == 0 else 1000) if 8 <= hour < 16 else 0)
     system_b = _system_b({"load_w": _hours(8, lambda d, h: 500), "pv1_power_w": sun, "pv2_power_w": sun})
     p = await service.read_profile(system_b, uuid4(), NOW, 5, 24)
-    assert (p.days, p.load[12], p.pv[12], p.pv[2]) == (8, .5, 2.0, 0)
+    assert (p.days, p.load[0][12], p.pv[12], p.pv[2]) == (8, .5, 2.0, 0)
     assert p.pv_low[12] == .8
-    system_b.get_hourly_averages.assert_awaited_once()
+    assert system_b.get_hourly_averages.await_count == 2      # home use and solar
 
 
 @pytest.mark.asyncio
@@ -38,13 +38,27 @@ async def test_a_stored_solar_total_is_used_instead_of_the_inputs():
     system_b = _system_b({"load_power_w": _hours(4, lambda d, h: 300), "pv_total_w": _hours(4, lambda d, h: 900),
                           "pv1_power_w": _hours(4, lambda d, h: 500)})
     p = await service.read_profile(system_b, uuid4(), NOW, 5, 24)
-    assert (p.load[3], p.pv[3]) == (.3, .9)
+    assert (p.load[2][3], p.pv[3]) == (.3, .9)
 
 
 @pytest.mark.asyncio
 async def test_a_typical_day_until_there_is_history():
     p = await service.read_profile(_system_b({"load_w": _hours(2, lambda d, h: 5000)}), uuid4(), NOW, 5, 24)
-    assert p.days == 0 and sum(p.load) == pytest.approx(24)
+    assert p.days == 0 and sum(p.load[4]) == pytest.approx(24)
+
+
+def _weekend(d, h):
+    day = (NOW - timedelta(days=1)).date() - timedelta(days=55 - d)
+    return 2000 if day.weekday() >= 5 else 500
+
+
+@pytest.mark.asyncio
+async def test_home_use_is_learned_for_each_weekday_after_two_weeks():
+    p = await service.read_profile(_system_b({"load_w": _hours(56, _weekend)}), uuid4(), NOW, 5, 24)
+    assert p.load[2][12] == .5
+    assert p.load[6][12] == pytest.approx((2.0 * 8 + .5 * 2) / 10)     # eight Sundays outweigh the average
+    p = await service.read_profile(_system_b({"load_w": _hours(10, lambda d, h: _weekend(d + 46, h))}), uuid4(), NOW, 5, 24)
+    assert p.load[2] == p.load[6]
 
 
 def test_outages_are_joined_and_past_ones_left_out():
@@ -115,3 +129,26 @@ async def test_small_differences_of_the_same_goal_are_not_written_again():
 async def test_no_plan_without_the_facts_it_needs(case):
     with pytest.raises(service.GoalError):
         await _preview(**case)
+
+
+@pytest.mark.asyncio
+async def test_the_plan_uses_the_weekday_of_today_and_tomorrow(monkeypatch):
+    seen = {}
+    real = service.make_plan
+    monkeypatch.setattr(service, "make_plan", lambda home, *a: seen.setdefault("home", home) and real(home, *a))
+    monkeypatch.setattr(service, "read_profile", AsyncMock(return_value=service.DayProfile(
+        [[d + 1.0] * 24 for d in range(7)], [0.0] * 24, [0.0] * 24, 20)))
+    plan = await _preview()                                   # a Sunday
+    load = seen["home"].load
+    assert (load[service.SLOTS - 1], load[20]) == (1.0, 7.0)
+    assert plan["usual"] == {"weekday": "Sunday", "by_weekday": True, "load_kw": [7.0] * 24}
+
+
+@pytest.mark.asyncio
+async def test_what_the_plan_does_to_the_highest_demand():
+    async def text(kw, **kwargs):
+        return (await _preview(demand={"kw": kw, "earlier": []}, **kwargs))["demand"]
+    assert (await text(5.0))["text"].startswith("Today adds no new peak")
+    assert "at least 1.5 kW anyway" in (await text(None))["text"]
+    needy = await text(4.0, soc=12, values={"grid_charge": 0}, site=_site(battery_capacity_kwh=10))
+    assert needy["today_kw"] <= 4.0 and needy["limit_kw"] == 6

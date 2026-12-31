@@ -366,6 +366,39 @@ class SystemBClient:
             logger.error("System B connection error: %s", e)
             raise SystemBClientError(f"Connection error: {str(e)}")
 
+    async def get_import_demand(
+        self,
+        site_id: UUID,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> Dict[str, Any]:
+        """
+        Get the highest 30-minute import of a site:
+        {demand_kw, ended_at, measured_from}, all None without readings.
+
+        Raises:
+            SystemBClientError: On API errors
+        """
+        try:
+            client = await self._get_client()
+            response = await client.get(
+                f"/api/v1/telemetry/import-demand/{site_id}",
+                params={"start_time": start_time.isoformat(), "end_time": end_time.isoformat()},
+            )
+            response.raise_for_status()
+            data = response.json()
+            return {
+                "demand_kw": data["demand_kw"],
+                **{k: datetime.fromisoformat(data[k]) if data[k] else None for k in ("ended_at", "measured_from")},
+            }
+        except httpx.HTTPStatusError as e:
+            raise SystemBClientError(
+                f"Failed to get import demand: {e.response.text}",
+                status_code=e.response.status_code,
+            )
+        except httpx.RequestError as e:
+            raise SystemBClientError(f"Connection error: {str(e)}")
+
     async def get_hourly_averages(
         self,
         device_id: UUID,

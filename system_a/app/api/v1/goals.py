@@ -2,7 +2,7 @@
 Goals: the owner picks what the inverter should work towards, sees the plan,
 and approves it.  Nothing is sent without that approval.
 """
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 from uuid import UUID
 
@@ -14,6 +14,7 @@ from .device_commands import UpdateSettingsResponse, check_device_access, send_s
 from ...application.interfaces.unit_of_work import UnitOfWork
 from ...application.services import goal_settings as gs
 from ...application.services.goal_planner import GOALS
+from ...application.services import site_demand_service
 from ...application.services.goal_service import SUGGESTION_DAYS, GoalError, preview
 from ...application.services.outage_prediction_service import OutagePredictionService
 from ...config import get_settings
@@ -53,6 +54,11 @@ class ApproveRequest(BaseModel):
     changes: Dict[str, Any] = Field(..., min_length=1, description="The changes the person was shown")
     previous: Dict[str, Any] = Field(default_factory=dict, description="The values before them")
     reason: Optional[str] = Field(None, max_length=300)
+
+
+class DemandRequest(BaseModel):
+    kw: Optional[float] = Field(None, ge=0.1, le=10_000, description="From the bill; null returns to the measured value")
+    cycle_start: Optional[date] = Field(None, description="First day of the bill; this month's bill if left out")
 
 
 class ReleaseRequest(BaseModel):
@@ -127,6 +133,7 @@ async def preview_goal(
             telemetry=await cache.get_telemetry(device.serial_number),
             prediction=await OutagePredictionService(DatabaseManager.get_session_factory()).predict(device.site_id),
             system_b=system_b_client,
+            demand=await site_demand_service.current(uow, system_b_client, site),
         )
     except GoalError as e:
         raise HTTPException(status.HTTP_409_CONFLICT, str(e))
@@ -180,3 +187,20 @@ async def release_settings(
     stored = await _stored_goal(device_id, current_user, uow)
     stored.released = {**stored.released, request.group: stored.updated_at.isoformat()}
     await uow.commit()
+
+
+@router.put(
+    "/{device_id}/highest-demand", status_code=status.HTTP_204_NO_CONTENT,
+    summary="Correct the highest demand of the site from a bill")
+async def correct_highest_demand(
+    device_id: UUID,
+    request: DemandRequest,
+    current_user: User = Depends(get_current_user),
+    uow: UnitOfWork = Depends(get_unit_of_work),
+) -> None:
+    device, _ = await _inverter(device_id, current_user, uow, require_manage=True)
+    site = await uow.sites.get_by_id(device.site_id)
+    try:
+        await site_demand_service.correct(uow, site, request.cycle_start, request.kw, current_user.id)
+    except ValueError as e:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(e))

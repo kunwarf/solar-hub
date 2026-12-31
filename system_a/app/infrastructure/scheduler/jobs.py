@@ -43,9 +43,31 @@ def register_jobs(scheduler: AsyncIOScheduler) -> None:
     from .billing_jobs import register_billing_jobs
     register_billing_jobs(scheduler)
 
+    # Highest 30-minute demand of each bill (raw readings are dropped after 7 days)
+    scheduler.add_job(
+        site_demand_job,
+        CronTrigger(minute=7),
+        id="site_demand",
+        name="Highest demand of each bill (hourly)",
+        replace_existing=True,
+    )
+
     # AI jobs: outage detection + future insight prefetch
     from .ai_jobs import register_ai_jobs
     register_ai_jobs(scheduler)
+
+
+async def site_demand_job() -> None:
+    """Measure the highest 30-minute import of every site with an inverter."""
+    from ...application.services.site_demand_service import measure_all_sites
+    from ...infrastructure.database.connection import get_unit_of_work
+    from ...infrastructure.external.system_b_client import get_system_b_client
+
+    try:
+        async with get_unit_of_work() as uow:
+            await measure_all_sites(uow, get_system_b_client())
+    except Exception as e:
+        logger.error("Highest demand job failed: %s", e, exc_info=True)
 
 
 async def sync_hourly_job() -> None:

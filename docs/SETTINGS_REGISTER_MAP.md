@@ -286,3 +286,22 @@ The settings page starts with three goals: **Maximise self-sufficiency** (with t
 
 ### Tests
 `tests/unit/services` in System A, `GoalPanel.test.ts`, and `frontend/e2e/inverter-goals.spec.ts` (run on its own, with `GOAL_SEND_FAMILIES=powdrive,senergy`).
+
+## Weekday patterns and the highest demand (step 6, 2026-12-31)
+
+**Home use for each weekday.** Learned from up to 56 days of `telemetry_hourly_local`, which is kept for a year, so nothing is stored twice. From 14 days on, each weekday has its own pattern: the more of that weekday were seen, the more it counts against the average of all days. Solar uses the last 14 days, because it changes with the season.
+
+**Highest demand (MDI).** The highest average import over any 30 minutes in a row, for each bill.
+- System B measures it: `GET /telemetry/import-demand/{site}`, in steps of 5 minutes, with the import and export of all inverters of the site added first. Half hours with missing readings are left out.
+- System A stores one row per bill in `site_demands`, for good. The job `site_demand` runs every hour at minute 7, because raw readings are dropped after 7 days. Opening a plan also brings it up to date.
+- The bill starts on the billing day of the existing billing settings (15 if there are none).
+- A person can correct it from the bill (`PUT /devices/{id}/highest-demand`, not for viewers). The measured value is kept.
+- The plan keeps grid charging under the highest of: the demand already on this bill, a quarter of the sanctioned load (`MIN_BILLED` in `goal_planner.py`, still the same for every site), or what the home reaches without charging. Outage protection comes first.
+
+**Limits**
+- In the first bill after going live, only the last 7 days before it can be measured. The page says from which day.
+- Senergy: `grid_w` is phase R only (register 4864). On a three-phase unit the demand is too low until phases S and T are added.
+- If two inverters measure the same grid cable with their own CT clamps, their import is counted twice. Correct it from the bill.
+- Slowing down a charge while it runs, and not starting everything together after an outage, come with automatic planning (step 7).
+
+**Going live:** System A migration `20261231_demand01` (only adds a table), then System B, then System A.

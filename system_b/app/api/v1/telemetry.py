@@ -5,7 +5,7 @@ Handles telemetry ingestion and retrieval.
 """
 import logging
 from datetime import datetime, timezone, timedelta
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -245,6 +245,21 @@ async def get_site_telemetry(
         device_ids=device_ids,
         limit=limit,
     )
+
+
+@router.get(
+    "/import-demand/{site_id}",
+    summary="Get the highest 30-minute import",
+    description="Highest average import of a site over any 30 minutes in a row, from raw readings (kept 7 days).",
+)
+async def get_import_demand(
+    site_id: UUID,
+    start_time: datetime,
+    end_time: datetime,
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    """Get the highest 30-minute import of a site."""
+    return await TelemetryRepository(session).get_import_demand(site_id, start_time, end_time)
 
 
 @router.get(
