@@ -500,8 +500,8 @@ export interface Alert {
   status: AlertStatus;
   title: string;
   message: string;
-  metric_name: string;
-  metric_value: number;
+  metric_name: string | null;
+  metric_value: number | null;
   threshold: number;
   triggered_at: string;
   acknowledged_by?: string;

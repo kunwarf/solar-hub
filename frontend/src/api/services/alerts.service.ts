@@ -45,7 +45,7 @@ export interface AlertFilters {
  * Determine alert category based on metric name and context
  */
 function determineCategory(alert: ApiAlert): UIAlert['category'] {
-  const metric = alert.metric_name.toLowerCase();
+  const metric = (alert.metric_name ?? '').toLowerCase();
   const title = alert.title.toLowerCase();
 
   if (metric.includes('grid') || title.includes('load shedding') || title.includes('grid')) {

@@ -52,6 +52,15 @@ async def check_org_access(org_id: UUID, user: User, uow: UnitOfWork) -> None:
         )
 
 
+async def check_belongs_to_org(entity, name: str, org_id: UUID) -> None:
+    """A site or device of another organization is treated as not existing."""
+    if not entity or entity.organization_id != org_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"{name} not found in this organization",
+        )
+
+
 async def check_org_admin(org_id: UUID, user: User, uow: UnitOfWork) -> None:
     """Verify user has admin access to organization."""
     org = await uow.organizations.get_by_id(org_id)
@@ -144,12 +153,8 @@ async def create_alert_rule(
 
     # Verify site if provided
     if rule_data.site_id:
-        site = await uow.sites.get_by_id(rule_data.site_id)
-        if not site or site.organization_id != rule_data.organization_id:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Site not found in this organization",
-            )
+        await check_belongs_to_org(
+            await uow.sites.get_by_id(rule_data.site_id), "Site", rule_data.organization_id)
 
     # Create domain entity
     condition = AlertCondition(
@@ -201,6 +206,7 @@ async def list_alert_rules(
     await check_org_access(organization_id, current_user, uow)
 
     if site_id:
+        await check_belongs_to_org(await uow.sites.get_by_id(site_id), "Site", organization_id)
         rules = await uow.alert_rules.get_by_site_id(site_id, is_active)
         total = len(rules)
         rules = rules[offset:offset + limit]
@@ -388,9 +394,11 @@ async def list_alerts(
         await check_org_access(organization_id, current_user, uow)
 
         if device_id:
+            await check_belongs_to_org(await uow.devices.get_by_id(device_id), "Device", organization_id)
             alerts = await uow.alerts.get_by_device_id(device_id, page_size, status_filter)
             total = len(alerts)
         elif site_id:
+            await check_belongs_to_org(await uow.sites.get_by_id(site_id), "Site", organization_id)
             alerts = await uow.alerts.get_by_site_id(
                 site_id, page_size, offset, status_filter, severity
             )
@@ -482,6 +490,7 @@ async def get_alert_summary(
     await check_org_access(organization_id, current_user, uow)
 
     if site_id:
+        await check_belongs_to_org(await uow.sites.get_by_id(site_id), "Site", organization_id)
         active_count = await uow.alerts.count_by_site_id(site_id, "active")
         acknowledged_count = await uow.alerts.count_by_site_id(site_id, "acknowledged")
         critical_count = await uow.alerts.count_by_site_id(site_id, "active", "critical")
