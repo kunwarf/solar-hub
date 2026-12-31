@@ -15,7 +15,7 @@ from ...application.interfaces.unit_of_work import UnitOfWork
 from ...application.services import goal_settings as gs
 from ...application.services.goal_planner import GOALS
 from ...application.services import site_demand_service
-from ...application.services.goal_service import SUGGESTION_DAYS, GoalError, preview
+from ...application.services.goal_service import SUGGESTION_DAYS, GoalError, peak_hours, preview
 from ...application.services.outage_prediction_service import OutagePredictionService
 from ...config import get_settings
 from ...domain.entities.device import DeviceType
@@ -39,6 +39,7 @@ class GoalResponse(BaseModel):
     suggestion_days: int = SUGGESTION_DAYS
     goals: List[Goal]
     can_send: bool = Field(..., description="Plans for this inverter type were tested on a real unit")
+    peak_hours: Optional[List[int]] = Field(None, description="First and last hour of the evening peak price, if any")
     setting_keys: List[str] = Field(..., description="Settings to read before a preview")
 
 
@@ -46,6 +47,11 @@ class PreviewRequest(BaseModel):
     goal: Goal
     save_for_peak: bool = False
     settings: Dict[str, Any] = Field(..., description="What the inverter holds now")
+
+
+class ChooseRequest(BaseModel):
+    goal: Goal
+    save_for_peak: bool = False
 
 
 class ApproveRequest(BaseModel):
@@ -99,13 +105,14 @@ async def get_goal(
     current_user: User = Depends(get_current_user),
     uow: UnitOfWork = Depends(get_unit_of_work),
 ) -> GoalResponse:
-    _, family = await _inverter(device_id, current_user, uow)
+    device, family = await _inverter(device_id, current_user, uow)
     stored = await uow.inverter_goals.get(device_id)
+    peak = peak_hours(await site_demand_service.billing_settings(uow, await uow.sites.get_by_id(device.site_id)))
     return GoalResponse(
         goal=stored.goal if stored else None,
         save_for_peak=stored.save_for_peak if stored else False,
         day=(datetime.now(timezone.utc) - stored.started_at).days + 1 if stored and stored.started_at else None,
-        goals=gs.goals_of(family), can_send=_can_send(family), setting_keys=gs.keys_to_read(family),
+        goals=gs.goals_of(family), can_send=_can_send(family), peak_hours=peak, setting_keys=gs.keys_to_read(family),
     )
 
 
@@ -134,11 +141,33 @@ async def preview_goal(
             prediction=await OutagePredictionService(DatabaseManager.get_session_factory()).predict(device.site_id),
             system_b=system_b_client,
             demand=await site_demand_service.current(uow, system_b_client, site),
+            peak=peak_hours(await site_demand_service.billing_settings(uow, site)),
         )
     except GoalError as e:
         raise HTTPException(status.HTTP_409_CONFLICT, str(e))
     except SystemBClientError:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "The plan could not be made. Try again.")
+
+
+def _choose(stored: InverterGoalModel, goal: str, save_for_peak: bool) -> None:
+    """The days of suggestions count from the first choice."""
+    stored.goal, stored.save_for_peak = goal, save_for_peak
+    stored.started_at = stored.started_at or stored.updated_at
+
+
+@router.put(
+    "/{device_id}/goal", status_code=status.HTTP_204_NO_CONTENT,
+    summary="Choose a goal without sending anything")
+async def choose_goal(
+    device_id: UUID,
+    request: ChooseRequest,
+    current_user: User = Depends(get_current_user),
+    uow: UnitOfWork = Depends(get_unit_of_work),
+) -> None:
+    _, family = await _inverter(device_id, current_user, uow, require_manage=True)
+    _check_goal(request.goal, family)
+    _choose(await _stored_goal(device_id, current_user, uow), request.goal, request.save_for_peak)
+    await uow.commit()
 
 
 @router.post(
@@ -165,8 +194,7 @@ async def approve_goal(
         source="goal", goal=GOALS[request.goal], reason=request.reason)
 
     stored = await _stored_goal(device_id, current_user, uow)
-    stored.goal, stored.save_for_peak = request.goal, request.save_for_peak
-    stored.started_at = stored.started_at or stored.updated_at
+    _choose(stored, request.goal, request.save_for_peak)
     stored.baseline = {**{k: v for k, v in request.previous.items() if k in request.changes}, **stored.baseline}
     await uow.commit()
     return sent

@@ -240,6 +240,7 @@ export interface SiteConfiguration {
   grid_connection_type: GridConnectionType;
   net_metering_enabled: boolean;
   sanctioned_load_kw?: number | null;
+  minimum_demand_pct?: number | null;
   disco_provider: DiscoProvider;
   tariff_category: string;
 }

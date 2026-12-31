@@ -18,8 +18,9 @@ DAY_START, HORIZON = 6, 34
 SLOTS = int((HORIZON - DAY_START) / STEP)
 EFFICIENCY = 0.95           # one way
 SPARE = 1.2                 # 20 % more than the average night needs
-MIN_BILLED = .25            # share of the sanctioned load that is billed as demand anyway
-PEAK = (18, 22)             # hours when power costs most
+MIN_BILLED = .25            # share of the sanctioned load that is billed as demand anyway, unless the site says
+PEAK = (18, 22)             # hours when power costs most, unless the tariff of the site says
+EVENING = (18, 22)          # the heavy hours of a home: charge before or after them
 FOREVER = 99.0              # "until the sun returns"
 _EPS = 1e-9
 
@@ -66,6 +67,8 @@ class Home:
     export_kw: float = 5.0                # what the inverter may export
     battery_kw: float = 5.0               # what the battery may deliver
     demand_kw: float = 0.0                # highest demand on this bill so far
+    min_billed: float = MIN_BILLED
+    peak: Optional[Tuple[int, int]] = PEAK      # None: power costs the same all evening
 
 
 @dataclass(frozen=True)
@@ -260,13 +263,13 @@ def make_plan(home: Home, goal: str, save_for_peak: bool = False, fixed: Fixed =
     dusk_slot = slot_of(dusk)
     # The inverter holds steps, not a curve: a new one every 4 hours, rounded to the safe side.
     stepped = [need[i] if i < dusk_slot else need[dusk_slot + (i - dusk_slot) // 16 * 16] for i in range(SLOTS)]
-    saves = goal == "self" and save_for_peak and fixed.keep is None and dusk < PEAK[0] and fixed.can_schedule
+    saves = goal == "self" and save_for_peak and home.peak and fixed.keep is None and dusk < home.peak[0] and fixed.can_schedule
     if fixed.keep is not None:
         keep = fixed.keep
     elif not fixed.can_schedule:
         keep = [floor] * SLOTS
     elif saves:
-        keep = [100 if dusk <= hour_of(i) < PEAK[0] else x for i, x in enumerate(stepped)]
+        keep = [100 if dusk <= hour_of(i) < home.peak[0] else x for i, x in enumerate(stepped)]
     else:
         keep = stepped
     setup = _Setup(floor, charge_w, charge_stop, first, keep, sell_at=need[dusk_slot])
@@ -303,10 +306,10 @@ def make_plan(home: Home, goal: str, save_for_peak: bool = False, fixed: Fixed =
                    "an outage.")
     if saves:
         why.append(f"From {clock(dusk)} the battery waits. What is not needed for an outage is used from "
-                   f"{clock(PEAK[0])}, when power costs most.")
+                   f"{clock(home.peak[0])}, when power costs most.")
 
     poor = _simulate(home, setup, home.pv_low)
-    ceiling = max(home.demand_kw, home.limit_kw * MIN_BILLED, poor.demand_kw)
+    ceiling = max(home.demand_kw, home.limit_kw * home.min_billed, poor.demand_kw)
     windows, too_low, over = _grid_charging(home, setup, need, sun, poor, ceiling, fixed)
     setup = replace(setup, windows=windows)
     day = _simulate(home, setup, home.pv)
@@ -427,7 +430,7 @@ def _grid_charging(home, setup, need, sun, poor, ceiling, fixed) -> Tuple[Tuple[
     sunset_near = sun[1] is not None and sun[1] - 1 <= start < sun[1] and first_low <= sun[1] + .01
     if first_low <= start + .01 or sunset_near:
         if sun[0] is None:
-            end = PEAK[0] if start < PEAK[0] - 1 else min(30, max(start + 1, sun[2]))
+            end = EVENING[0] if start < EVENING[0] - 1 else min(30, max(start + 1, sun[2]))
         elif start < sun[1] - 1:
             end = max(sun[0], start + STEP) if start <= sun[0] else min(sun[1], start + 4)
         else:
@@ -439,13 +442,13 @@ def _grid_charging(home, setup, need, sun, poor, ceiling, fixed) -> Tuple[Tuple[
     # Then let the sun try, and top up as late as possible before dusk.
     begin = windows[0].end if windows else start
     low = falls_short(simulate(), begin)
-    if low is not None and start + .01 < low <= PEAK[0]:
+    if low is not None and start + .01 < low <= EVENING[0]:
         end = max(low, begin + STEP)
         window, demand = pick(begin, end, level_for(low, low), True)
         windows.append(window)
         over |= demand > ceiling + .01
     # After an evening outage: again in the night, away from the heavy hours.
-    low = falls_short(simulate(), max(PEAK[1], start))
+    low = falls_short(simulate(), max(EVENING[1], start))
     if low is not None:
         begin = max(low, 23, start, *(w.end for w in windows))
         end = min(30, max(begin + 1, sun[2]))

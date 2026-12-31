@@ -143,6 +143,7 @@ def site_to_response(site: Site) -> SiteResponse:
             grid_connection_type=config.grid_connection_type.value,
             net_metering_enabled=config.net_metering_enabled,
             sanctioned_load_kw=config.sanctioned_load_kw,
+            minimum_demand_pct=config.minimum_demand_pct,
             disco_provider=disco_code(config.disco_provider),
             tariff_category=config.tariff_category,
             reference_number=config.consumer_reference,

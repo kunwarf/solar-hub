@@ -87,7 +87,7 @@ export function GoalPanel({
 
   // Not an inverter this is made for, or an older server: show the rest as usual.
   if (!state.data) return null;
-  const { goal: active, goals, can_send: canSend, day, suggestion_days: days } = state.data;
+  const { goal: active, goals, can_send: canSend, day, suggestion_days: days, peak_hours: peakHours = [18, 22] } = state.data;
   const choose = (goal: GoalId, peak = goal === active && state.data.save_for_peak) => setOpen({ goal, peak });
 
   const p = open ? plan.data : undefined;
@@ -109,6 +109,19 @@ export function GoalPanel({
       setSending(false);
       void state.refetch();
       onSaved();
+    }
+  };
+
+  const makeMine = async ({ goal, peak }: { goal: GoalId; peak: boolean }) => {
+    setSending(true);
+    try {
+      await deviceCommandsService.chooseGoal(deviceId, goal, peak);
+      await state.refetch();
+      toast.success("This is your goal now", { description: "Nothing was sent to the inverter." });
+    } catch {
+      toast.error("Your goal could not be saved. Try again.");
+    } finally {
+      setSending(false);
     }
   };
 
@@ -174,7 +187,7 @@ export function GoalPanel({
         })}
       </div>
 
-      {open?.goal === "self" && profile.id !== "voltronic" && (
+      {open?.goal === "self" && profile.id !== "voltronic" && peakHours && (
         <label className="flex items-start gap-2.5 text-[13.5px]">
           <input
             type="checkbox"
@@ -186,7 +199,7 @@ export function GoalPanel({
           <span>
             <span className="font-medium">Save spare battery for peak hours</span>
             <span className={`block text-[13px] ${MUTED}`}>
-              18:00 to 22:00, when power costs most. The grid never charges the battery just to save money.
+              {peakHours[0]}:00 to {peakHours[1]}:00, when power costs most. The grid never charges the battery just to save money.
             </span>
           </span>
         </label>
@@ -213,9 +226,14 @@ export function GoalPanel({
             onCorrect={correct}
           >
             {readOnly ? null : !canSend ? (
-              <p className="rounded-xl bg-zinc-100 dark:bg-zinc-800 px-4 py-3 text-[13.5px]">
-                This plan is a suggestion only. Sending it opens after a supervised test on an inverter of this type.
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-zinc-100 dark:bg-zinc-800 px-4 py-3 text-[13.5px]">
+                <p>
+                  This plan is a suggestion only. Sending it opens after a supervised test on an inverter of this type.
+                </p>
+                {(active !== open.goal || state.data.save_for_peak !== open.peak) && (
+                  <Button onClick={() => void makeMine(open)} pending={sending}>Make this my goal</Button>
+                )}
+              </div>
             ) : Object.keys(toSend).length === 0 ? (
               <p className="rounded-xl bg-zinc-100 dark:bg-zinc-800 px-4 py-3 text-[13.5px]">
                 {held.length ? "The rest of this plan cannot be sent yet." : "The inverter already holds this plan. Nothing needs to be sent."}

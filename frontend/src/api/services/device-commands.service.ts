@@ -90,6 +90,8 @@ export interface GoalState {
   goals: GoalId[];
   /** False: plans for this inverter type are suggestions only */
   can_send: boolean;
+  /** Evening hours with the higher price; null when the tariff has none, missing from an older server */
+  peak_hours?: [number, number] | null;
   /** Settings to read before asking for a plan */
   setting_keys: string[];
 }
@@ -280,6 +282,11 @@ class DeviceCommandsService {
 
   async getGoal(deviceId: string): Promise<GoalState> {
     return (await apiClient.get<GoalState>(`/devices/${deviceId}/goal`)).data;
+  }
+
+  /** Choose a goal; sends nothing to the inverter */
+  async chooseGoal(deviceId: string, goal: GoalId, saveForPeak: boolean): Promise<void> {
+    await apiClient.put(`/devices/${deviceId}/goal`, { goal, save_for_peak: saveForPeak });
   }
 
   /** Plan the rest of today for a goal; sends nothing to the inverter */

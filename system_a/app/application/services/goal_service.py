@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from ...infrastructure.external.system_b_client import SystemBClient, SystemBClientError
 from . import goal_settings as gs
-from .goal_planner import DAY_START, FOREVER, GOALS, HORIZON, MIN_BILLED, SLOTS, STEP, Home, clock, hour_of, make_plan, timeline, with_fast_charging
+from .goal_planner import DAY_START, FOREVER, GOALS, HORIZON, MIN_BILLED, PEAK, SLOTS, STEP, Home, clock, hour_of, make_plan, timeline, with_fast_charging
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +126,17 @@ def expected_outages(prediction, start: float) -> List[Tuple[float, float]]:
     return joined
 
 
+def peak_hours(billing) -> Optional[Tuple[int, int]]:
+    """
+    The evening hours with the higher price, from the billing settings of the site; the usual ones without any.
+    None when the tariff has no such hours. Energy saved during the day only helps in the evening.
+    """
+    if billing is None:
+        return PEAK
+    windows = [(w.start_hour, w.end_hour) for w in billing.tou_config.peak_windows]
+    return max(((a, b) for a, b in windows if 12 <= a < b), default=None)
+
+
 def _duration(hours: float) -> str:
     if hours < 1:
         return f"{round(hours * 60)} minutes"
@@ -151,16 +162,16 @@ def _demand(plan, demand: Dict[str, Any], home: Home, share: int, limit_w: Optio
     """What the plan does to the highest demand of this bill, for the whole site."""
     today, ceiling = plan.day.demand_kw * share, plan.ceiling_kw * share
     highest = demand.get("kw")
-    billed_anyway = home.limit_kw * MIN_BILLED * share
+    billed_anyway = home.limit_kw * home.min_billed * share
     if highest is not None and today <= highest + .05:
         text = (f"Today adds no new peak. The plan stays at or under {highest:.1f} kW, and going up to a level you "
                 "already reached costs nothing extra.")
     elif plan.over_ceiling:
         text = (f"Today raises it to {today:.1f} kW. Staying ready for an outage comes first. "
                 "This is the smallest increase the plan could find.")
-    elif limit_w and today <= billed_anyway + .05:
+    elif limit_w and home.min_billed and today <= billed_anyway + .05:
         text = (f"Today reaches {today:.1f} kW, at no extra cost. Your provider bills at least {billed_anyway:.1f} kW "
-                "anyway, a quarter of the sanctioned load.")
+                f"anyway, {home.min_billed:.0%} of the sanctioned load.")
     else:
         text = (f"Today can reach {today:.1f} kW. Charging the battery is kept under {ceiling:.1f} kW, "
                 "which the home’s own use reaches anyway.")
@@ -176,7 +187,8 @@ async def preview(
     *, device, site, site_inverters: int, family: str, goal: str, save_for_peak: bool,
     values: Dict[str, Any], stored, last_writes: Dict[str, Dict[str, Any]],
     telemetry: Optional[Dict[str, Any]], prediction, system_b: SystemBClient,
-    demand: Optional[Dict[str, Any]] = None, now: Optional[datetime] = None,
+    demand: Optional[Dict[str, Any]] = None, peak: Optional[Tuple[int, int]] = PEAK,
+    now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """The plan for the rest of today, in words and as settings.  Sends nothing."""
     now = now or datetime.now(ZoneInfo(site.timezone or "Asia/Karachi"))
@@ -237,6 +249,9 @@ async def preview(
         outages=expected_outages(prediction, start),
         limit_kw=limit_kw, export_kw=export_kw, battery_kw=inverter_kw,
         demand_kw=((demand or {}).get("kw") or 0) / share,
+        min_billed=MIN_BILLED if config is None or config.minimum_demand_pct is None
+        else float(config.minimum_demand_pct) / 100,
+        peak=peak,
     )
     plan = await asyncio.to_thread(make_plan, home, goal, save_for_peak, current.limits(start))
 

@@ -67,6 +67,9 @@ const TariffSettings = () => {
   const [site, setSite] = useState<Site | null>(null);
   // As typed. Empty until known: goals use it as the export limit, so it is never guessed.
   const [load, setLoad] = useState('');
+  // Empty: 25, which most companies use.
+  const [minimum, setMinimum] = useState('');
+  const minimumValid = minimum === '' || (Number(minimum) >= 0 && Number(minimum) <= 100);
   // Asked only while the site has no system details, which the server needs to store the rest.
   const [system, setSystem] = useState({ panels: '', panelWatts: '', inverterKw: '', batteryKwh: '' });
   const needsSystem = !!site && !site.configuration;
@@ -105,6 +108,7 @@ const TariffSettings = () => {
           setLoad(String(cfg.sanctioned_load_kw));
           updateConfig({ sanctionedLoad: cfg.sanctioned_load_kw });
         }
+        setMinimum(cfg?.minimum_demand_pct == null ? '' : String(cfg.minimum_demand_pct));
         if (cfg?.disco_provider) {
           updateConfig({ disco: cfg.disco_provider.toUpperCase() as DiscoCode });
         }
@@ -140,6 +144,9 @@ const TariffSettings = () => {
               battery_capacity_kwh: Number(system.batteryKwh) || null,
             }),
             ...(load !== '' && { sanctioned_load_kw: Number(load) }),
+            ...((minimum !== '' || existingCfg?.minimum_demand_pct != null) && {
+              minimum_demand_pct: minimum === '' ? null : Number(minimum),
+            }),
             net_metering_enabled: config.netMeteringEnabled,
             disco_provider: config.disco,
             tariff_category: config.consumerCategory,
@@ -357,6 +364,28 @@ const TariffSettings = () => {
                     {loadValid
                       ? 'Printed on your bill. Goals never send more than this to the grid.'
                       : `Enter a number above 0, up to ${MAX_LOAD_KW}.`}
+                  </p>
+                </div>
+
+                <div className="space-y-2">
+                  <Label htmlFor="minimum-demand">Minimum billed demand (%)</Label>
+                  <Input
+                    id="minimum-demand"
+                    type="number"
+                    inputMode="decimal"
+                    step="any"
+                    min={0}
+                    max={100}
+                    placeholder="25"
+                    value={minimum}
+                    aria-invalid={!minimumValid}
+                    aria-describedby="minimum-demand-help"
+                    onChange={(e) => setMinimum(e.target.value)}
+                  />
+                  <p id="minimum-demand-help" className={`text-xs ${minimumValid ? 'text-muted-foreground' : 'text-destructive'}`}>
+                    {minimumValid
+                      ? 'Share of the sanctioned load your company bills as demand anyway. Empty means 25%.'
+                      : 'Enter a number from 0 to 100.'}
                   </p>
                 </div>
               </div>
@@ -624,7 +653,7 @@ const TariffSettings = () => {
             <RotateCcw className="h-4 w-4 mr-2" />
             Reset to Defaults
           </Button>
-          <Button onClick={handleSave} disabled={isSaving || !loadValid || (needsSystem && !systemValid)}>
+          <Button onClick={handleSave} disabled={isSaving || !loadValid || !minimumValid || (needsSystem && !systemValid)}>
             {isSaving ? (
               <Loader2 className="h-4 w-4 mr-2 animate-spin" />
             ) : (

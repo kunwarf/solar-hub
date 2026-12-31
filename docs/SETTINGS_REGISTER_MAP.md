@@ -287,6 +287,10 @@ The settings page starts with three goals: **Maximise self-sufficiency** (with t
 ### Tests
 `tests/unit/services` in System A, `GoalPanel.test.ts`, and `frontend/e2e/inverter-goals.spec.ts` (run on its own, with `GOAL_SEND_FAMILIES=powdrive,senergy`).
 
+**Choosing a goal.** `PUT /devices/{id}/goal` stores the choice without sending anything (button "Make this my goal" while plans are suggestions only). The first choice, or the first approved plan, is day 1 of the 14 days of suggestions.
+
+**Peak hours** come from the billing settings of the site (tariff of the company, else its own), the same as the bills. Only a window that starts at noon or later counts. Without billing settings: 18:00 to 22:00. A tariff without evening peak hours hides the switch.
+
 ## Weekday patterns and the highest demand (step 6, 2026-12-31)
 
 **Home use for each weekday.** Learned from up to 56 days of `telemetry_hourly_local`, which is kept for a year, so nothing is stored twice. From 14 days on, each weekday has its own pattern: the more of that weekday were seen, the more it counts against the average of all days. Solar uses the last 14 days, because it changes with the season.
@@ -296,7 +300,7 @@ The settings page starts with three goals: **Maximise self-sufficiency** (with t
 - System A stores one row per bill in `site_demands`, for good. The job `site_demand` runs every hour at minute 7, because raw readings are dropped after 7 days. Opening a plan also brings it up to date.
 - The bill starts on the billing day of the existing billing settings (15 if there are none).
 - A person can correct it from the bill (`PUT /devices/{id}/highest-demand`, not for viewers). The measured value is kept.
-- The plan keeps grid charging under the highest of: the demand already on this bill, a quarter of the sanctioned load (`MIN_BILLED` in `goal_planner.py`, still the same for every site), or what the home reaches without charging. Outage protection comes first.
+- The plan keeps grid charging under the highest of: the demand already on this bill, the minimum the company bills anyway (`minimum_demand_pct` of the site, set in Tariff Settings; 25 % of the sanctioned load when empty), or what the home reaches without charging. Outage protection comes first.
 
 **Limits**
 - In the first bill after going live, only the last 7 days before it can be measured. The page says from which day.

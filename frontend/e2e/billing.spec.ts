@@ -80,6 +80,11 @@ test('The sanctioned load reaches the server and an edit is not undone', async (
   await load.fill('0');
   await expect(save).toBeDisabled();
   await load.fill('17.5');
+  const minimum = page.getByLabel('Minimum billed demand (%)');
+  await expect(minimum).toHaveValue('');
+  await minimum.fill('101');
+  await expect(save).toBeDisabled();
+  await minimum.fill('40');
   const loaded = lists;
   await page.waitForTimeout(1500);                     // long enough for the old reload loop
   await expect(load).toHaveValue('17.5');
@@ -87,11 +92,13 @@ test('The sanctioned load reaches the server and an edit is not undone', async (
   await page.screenshot({ path: info.outputPath('load.png'), fullPage: true });
   await save.click();
   await expect(page.getByText('Tariff Settings Saved', { exact: true })).toBeVisible();
-  expect(await read()).toEqual({ ...before, sanctioned_load_kw: 17.5, tariff_category: 'residential',
+  expect(await read()).toEqual({ ...before, sanctioned_load_kw: 17.5, minimum_demand_pct: 40, tariff_category: 'residential',
     disco_provider: before.disco_provider ?? 'lesco' });
   await load.fill(String(before.sanctioned_load_kw));
+  await minimum.fill('');
   await save.click();
   await expect.poll(async () => (await read()).sanctioned_load_kw).toBe(before.sanctioned_load_kw);
+  expect((await read()).minimum_demand_pct).toBeNull();
 });
 
 test('A home without system details is asked for them once (phone)', async ({ page, request }, info) => {
