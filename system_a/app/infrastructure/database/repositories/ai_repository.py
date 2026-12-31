@@ -118,42 +118,39 @@ class SQLAlchemyGridOutageRepository:
 
         Used by OutagePredictionService to compute confidence-scored windows.
 
-        Returns rows: {slot_start, total_days_sampled, hit_count, rate}
+        Returns rows: {slot_start, slot_end, hit_count, day_count, rate}.
+        day_count is every such weekday since the first recorded outage, with or
+        without one, up to yesterday. One day alone is no pattern.
         """
-        since = datetime.now(timezone.utc) - timedelta(days=days)
-
-        # Count how many times the target day_of_week appeared in the history window
-        day_count_result = await self._session.execute(
-            text("""
-                SELECT COUNT(DISTINCT date_trunc('day', started_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Karachi'))
-                FROM grid_outages
-                WHERE site_id = :site_id
-                  AND started_at >= :since
-                  AND day_of_week = :dow
-            """),
-            {"site_id": str(site_id), "since": since, "dow": day_of_week},
-        )
-        day_count = day_count_result.scalar() or 0
-        if day_count == 0:
-            return []
-
-        # Count outages per 2-hour slot
         rows = await self._session.execute(
             text("""
-                SELECT
-                    (started_hour_pkt / :slot_h) * :slot_h      AS slot_start,
-                    COUNT(*)                                     AS hit_count
-                FROM grid_outages
-                WHERE site_id      = :site_id
-                  AND started_at   >= :since
-                  AND day_of_week  = :dow
+                WITH past AS (
+                    SELECT (started_at AT TIME ZONE 'Asia/Karachi')::date AS day,
+                           day_of_week, started_hour_pkt, ended_at
+                    FROM grid_outages
+                    WHERE site_id = :site_id AND started_at >= :since
+                ),
+                today AS (SELECT (now() AT TIME ZONE 'Asia/Karachi')::date AS day),
+                sampled AS (
+                    SELECT COUNT(*) AS days
+                    FROM generate_series((SELECT MIN(day) FROM past)::timestamp,
+                                         (SELECT day FROM today) - interval '1 day', interval '1 day') AS d
+                    WHERE EXTRACT(ISODOW FROM d) - 1 = :dow
+                )
+                SELECT (started_hour_pkt / :slot_h) * :slot_h AS slot_start,
+                       COUNT(DISTINCT past.day)               AS hit_count,
+                       sampled.days                           AS day_count
+                FROM past, today, sampled
+                WHERE day_of_week = :dow
+                  AND past.day < today.day
                   AND ended_at IS NOT NULL
-                GROUP BY slot_start
+                  AND sampled.days >= 2
+                GROUP BY slot_start, sampled.days
                 ORDER BY slot_start
             """),
             {
                 "site_id": str(site_id),
-                "since": since,
+                "since": datetime.now(timezone.utc) - timedelta(days=days),
                 "dow": day_of_week,
                 "slot_h": slot_hours,
             },
@@ -163,8 +160,8 @@ class SQLAlchemyGridOutageRepository:
                 "slot_start": row.slot_start,
                 "slot_end": row.slot_start + slot_hours,
                 "hit_count": row.hit_count,
-                "day_count": day_count,
-                "rate": row.hit_count / day_count if day_count > 0 else 0.0,
+                "day_count": row.day_count,
+                "rate": row.hit_count / row.day_count,
             }
             for row in rows.fetchall()
         ]

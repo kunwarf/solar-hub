@@ -36,3 +36,7 @@ Problems of the grid itself, and Deye's F13 (mode changed), are shown as warning
 ## Browser test
 
 `frontend/e2e/alerts.spec.ts` needs open alerts. Run the simulators normally for one check (2 minutes), then stop one and run the others without grid (`grid_voltage_v` 0 for Powdrive, `inverter_mode` 4 for Senergy), the Powdrive also with `battery_soc_pct` 12 and `fault_word_1` 2. After about 12 minutes all four alerts are open.
+
+## Which power cuts are expected
+
+`get_pattern_by_hour_slot` counts, for each two-hour slot, on how many of the past same weekdays (60 days, since the first recorded cut, up to yesterday) a cut started. A slot is expected from half of those days on, and only after two such weekdays. Days without a cut count too.
