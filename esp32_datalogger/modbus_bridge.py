@@ -27,6 +27,9 @@ class ModbusBridge:
     # MBAP Header: Transaction ID (2) + Protocol ID (2) + Length (2) + Unit ID (1)
     MBAP_HEADER_SIZE = 7
 
+    # First frame to the server: type (1) + length (4) + our serial
+    MSG_IDENTITY = 0x07
+
     def __init__(self, rtu_master, config=None):
         """
         Initialize bridge.
@@ -72,6 +75,7 @@ class ModbusBridge:
         # server restarts).  Without this the bridge waited forever while
         # still reporting connected=true.
         self._idle_windows = 0
+        self._server_accepts_identity = False
 
         # Last time we successfully wrote bytes to the server socket.  Read
         # by the firmware watchdog (esp32_datalogger/watchdog.py) to detect
@@ -96,6 +100,13 @@ class ModbusBridge:
             self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.socket.settimeout(10)
             self.socket.connect((host, port))
+
+            # Say who we are, so the server need not guess which logger this
+            # inverter belongs to.  Only if the server told us it understands
+            # this: an older one would take it for a broken Modbus frame.
+            if self._server_accepts_identity:
+                serial = self.config["device"]["serial"].encode("utf-8")
+                self.socket.sendall(struct.pack(">BI", self.MSG_IDENTITY, len(serial)) + serial)
 
             # Set socket options for keepalive
             self.socket.settimeout(None)  # Blocking mode
@@ -185,6 +196,7 @@ class ModbusBridge:
         if status_code == 200:
             self._registered = True
             self._device_id = response.get("device_id") if response else None
+            self._server_accepts_identity = bool(response and response.get("accepts_identity"))
             is_claimed = response.get("is_claimed", False) if response else False
             polling_ms = response.get("polling_interval_ms", 5000) if response else 5000
             print("[Bridge] Registration successful!")
@@ -212,18 +224,19 @@ class ModbusBridge:
         while self._running:
             # Connect if not connected
             if not self._connected:
-                if not self.connect():
-                    print("[Bridge] Retrying in {}s...".format(reconnect_delay))
-                    time.sleep(reconnect_delay)
-                    self.stats["reconnects"] += 1
-                    continue
-
-                # Register device with System B after successful connection
+                # Register first: the answer says whether connect() may
+                # announce our serial
                 if not self._registered:
                     if self.register_device():
                         print("[Bridge] Device registered with System B")
                     else:
                         print("[Bridge] Registration failed, continuing anyway...")
+
+                if not self.connect():
+                    print("[Bridge] Retrying in {}s...".format(reconnect_delay))
+                    time.sleep(reconnect_delay)
+                    self.stats["reconnects"] += 1
+                    continue
 
             try:
                 # Set read timeout for keepalive

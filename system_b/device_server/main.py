@@ -89,6 +89,7 @@ class DeviceServer:
         # In-memory set of data logger serials already paired this session.
         # Prevents two inverters from racing to claim the same orphan data logger.
         self._claimed_data_loggers: set = set()
+        self._pairing_lock = asyncio.Lock()
 
     async def start(self) -> None:
         """Start the device server."""
@@ -172,10 +173,12 @@ class DeviceServer:
             device_registry_client=self.device_registry_client
         )
         self.command_worker = CommandWorker(
-            poll_interval=5.0,
-            batch_size=10,
+            poll_interval=1.0,
+            batch_size=50,
+            max_concurrent=50,
         )
         self.command_worker.set_executor(self.command_executor)
+        self.command_worker.set_connected_serials(self.device_manager.get_connected_serials)
 
         # Wire database callbacks for command queue
         logger.info("[DEVICE_SERVER] Wiring command worker database callbacks...")
@@ -339,39 +342,58 @@ class DeviceServer:
                 await self.device_registry_client.mark_as_serial_bridge(
                     device_state.serial_number
                 )
+        elif (
+            self.device_registry_client
+            and device_state.extra_data.get("logger_serial")
+            and await self.device_registry_client.link_logger(
+                data_logger_serial=device_state.extra_data["logger_serial"],
+                inverter_serial=device_state.serial_number,
+            )
+        ):
+            # The logger said who it is on this very connection: no guessing.
+            # This also follows a swapped inverter or logger.
+            logger_serial = device_state.extra_data["logger_serial"]
+            self.device_manager.assign_logger(device_id, logger_serial)
+            self._claimed_data_loggers.add(logger_serial)
+            logger.info(
+                f"Linked device by logger identity: data_logger={logger_serial}, "
+                f"inverter={device_state.serial_number}"
+            )
         elif self.device_registry_client:
             # Link Modbus-identified inverter serial with data logger serial from
             # self-registration. This is critical for telemetry caching — we cache
             # under the data logger serial which is what the user sees on the device.
-            data_logger_serial = await self.device_registry_client.get_device_by_inverter_serial(
-                device_state.serial_number
-            )
-
-            if not data_logger_serial:
-                # Look for a recently self-registered orphan device of the same type.
-                # Check _claimed_data_loggers BEFORE awaiting to avoid the race where
-                # two inverters connect simultaneously and both see the same unclaimed
-                # data logger before either commits the DB update.
-                candidate = await self.device_registry_client.get_recently_connected_serial(
-                    device_type=device_state.device_type,
-                    within_minutes=10,
+            # One inverter at a time: the next one must see this one's link.
+            async with self._pairing_lock:
+                data_logger_serial = await self.device_registry_client.get_device_by_inverter_serial(
+                    device_state.serial_number
                 )
 
-                if candidate and candidate not in self._claimed_data_loggers:
-                    # Claim it immediately (no await between check and add)
-                    self._claimed_data_loggers.add(candidate)
-                    data_logger_serial = candidate
-                    # Link the inverter serial to this data logger for future lookups
-                    await self.device_registry_client.update_inverter_serial(
-                        data_logger_serial=data_logger_serial,
-                        inverter_serial=device_state.serial_number,
+                if not data_logger_serial:
+                    # Look for a recently self-registered orphan device of the same type.
+                    # Check _claimed_data_loggers BEFORE awaiting to avoid the race where
+                    # two inverters connect simultaneously and both see the same unclaimed
+                    # data logger before either commits the DB update.
+                    candidate = await self.device_registry_client.get_recently_connected_serial(
+                        device_type=device_state.device_type,
+                        within_minutes=10,
                     )
-                elif candidate:
-                    logger.warning(
-                        f"Data logger {candidate} already claimed this session, "
-                        f"inverter {device_state.serial_number} has no paired data logger. "
-                        f"Telemetry will be cached under inverter serial."
-                    )
+
+                    if candidate and candidate not in self._claimed_data_loggers:
+                        # Claim it immediately (no await between check and add)
+                        self._claimed_data_loggers.add(candidate)
+                        data_logger_serial = candidate
+                        # Link the inverter serial to this data logger for future lookups
+                        await self.device_registry_client.update_inverter_serial(
+                            data_logger_serial=data_logger_serial,
+                            inverter_serial=device_state.serial_number,
+                        )
+                    elif candidate:
+                        logger.warning(
+                            f"Data logger {candidate} already claimed this session, "
+                            f"inverter {device_state.serial_number} has no paired data logger. "
+                            f"Telemetry will be cached under inverter serial."
+                        )
 
             if data_logger_serial:
                 self._claimed_data_loggers.add(data_logger_serial)
@@ -385,6 +407,9 @@ class DeviceServer:
                     f"No data logger serial found for inverter {device_state.serial_number}. "
                     f"Telemetry will be cached under inverter serial."
                 )
+
+        # Start polling first: System A may be slow or down
+        await self.polling_scheduler.schedule_polling(device_id)
 
         # Register with System A (if configured)
         if self.system_a_client:
@@ -402,9 +427,6 @@ class DeviceServer:
                     model=device_state.model,
                     manufacturer=device_state.manufacturer,
                 )
-
-        # Start polling
-        await self.polling_scheduler.schedule_polling(device_id)
 
     async def _on_device_removed(
         self,

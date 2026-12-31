@@ -205,3 +205,22 @@ Wi-Fi registers 0x3060-0x307F are never read or written.
 ### Tests
 - `system_b/tests/unit/commands/`: engine against simulated inverters.
 - `frontend/e2e/inverter-settings.spec.ts`: browser tests through the whole stack; the setup is described at the top of the file.
+
+---
+
+## Command queue and logger identity (step 2, 2026-12-31)
+
+**Queue** (`workers/command_worker.py`, `storage/command_db_client.py`)
+- Different inverters are served side by side, at most 50 at once. One inverter gets one command at a time.
+- Only commands for connected inverters are fetched, one per inverter, so offline ones cannot block the rest. Saves (priority 4) go before reads (7).
+- A command is claimed in the database before it runs, so two server processes cannot both run it.
+- A command that hangs is given up after 5 minutes. One left behind by a stopped server ends as `timeout` after 10 minutes.
+- `reboot_datalogger` is left for the logger itself.
+- A command never falls back to "the only inverter connected".
+
+**Logger identity** (`connection_manager.py`, `main.py`, `esp32_datalogger/modbus_bridge.py`)
+- A Modbus logger may send its serial first: byte 0x07, 4-byte big-endian length, serial. Normal Modbus follows.
+- The logger does so only if the answer to self-registration contains `accepts_identity: true`.
+- The announced serial wins over the stored link, so a swapped inverter or logger is linked again by itself.
+- Loggers with older firmware are paired as before: the stored link, else the most recently registered logger. That guess can be wrong when two new loggers start within 10 minutes.
+- **Order when going live:** device server first, then the System B API, then the firmware. An older device server does not understand the 0x07 message.

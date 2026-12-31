@@ -230,6 +230,43 @@ class DeviceRegistryClient:
             logger.error(f"Error updating device registry: {e}")
             return False
 
+    async def link_logger(self, data_logger_serial: str, inverter_serial: str) -> bool:
+        """
+        Link a data logger that announced itself to the inverter behind it.
+
+        The inverter is unlinked from any other logger, so one inverter never
+        belongs to two loggers.
+
+        Returns:
+            True if the logger is registered and now linked, False otherwise.
+        """
+        if not await self.update_inverter_serial(data_logger_serial, inverter_serial):
+            logger.warning(
+                f"Data logger {data_logger_serial} announced itself but is not registered"
+            )
+            return False
+
+        try:
+            async with self._session_factory() as session:
+                await session.execute(
+                    text("""
+                    UPDATE device_registry
+                    SET metadata = metadata - 'inverter_serial',
+                        updated_at = CAST(:now AS timestamptz)
+                    WHERE metadata->>'inverter_serial' = CAST(:inverter_serial AS text)
+                      AND serial_number != CAST(:data_logger_serial AS text)
+                    """),
+                    {
+                        "data_logger_serial": data_logger_serial,
+                        "inverter_serial": inverter_serial,
+                        "now": datetime.now(timezone.utc),
+                    },
+                )
+                await session.commit()
+        except Exception as e:
+            logger.error(f"Error unlinking {inverter_serial} from other loggers: {e}")
+        return True
+
     async def get_device_by_inverter_serial(
         self,
         inverter_serial: str,

@@ -193,6 +193,8 @@ class ModbusDeviceSimulator:
         reconnect_delay: float = 5.0,
         family: Optional[str] = None,
         register_map_path: Optional[str] = None,
+        logger_serial: Optional[str] = None,
+        response_delay: float = 0.0,
     ):
         """
         Initialize the Modbus device simulator.
@@ -209,7 +211,11 @@ class ModbusDeviceSimulator:
             serial_number: Device serial number (generated if not provided)
             update_interval: Interval for updating simulated values (seconds)
             reconnect_delay: Delay before reconnection attempt (seconds)
+            logger_serial: Announce this data logger serial on connect
+            response_delay: Seconds before each answer, like a real RTU line
         """
+        self.response_delay = response_delay
+        self.logger_serial = logger_serial
         self.server_host = server_host
         self.server_port = server_port
         self.device_type = device_type.lower()
@@ -742,6 +748,8 @@ class ModbusDeviceSimulator:
                 pdu = await self._reader.readexactly(length - 1)
 
                 # Process request and send the response frame
+                if self.response_delay:
+                    await asyncio.sleep(self.response_delay)
                 self._writer.write(self.handle_frame(header + pdu))
                 await self._writer.drain()
 
@@ -767,6 +775,10 @@ class ModbusDeviceSimulator:
                 self.server_host,
                 self.server_port,
             )
+            if self.logger_serial:
+                serial = self.logger_serial.encode("utf-8")
+                self._writer.write(struct.pack(">BI", 0x07, len(serial)) + serial)
+                await self._writer.drain()
             self._connected = True
             return True
         except Exception as e:
@@ -1173,6 +1185,18 @@ async def main():
         help="Device serial number (generated if not provided)",
     )
     parser.add_argument(
+        "--logger-serial",
+        type=str,
+        default=None,
+        help="Announce this data logger serial on connect, like current ESP32 firmware",
+    )
+    parser.add_argument(
+        "--response-delay",
+        type=float,
+        default=0.0,
+        help="Seconds before each answer, like a real RTU line",
+    )
+    parser.add_argument(
         "--family",
         choices=["powdrive", "senergy", "voltronic"],
         default=None,
@@ -1237,6 +1261,8 @@ async def main():
             serial_number=args.serial_number,
             family=args.family,
             register_map_path=args.register_map,
+            logger_serial=args.logger_serial,
+            response_delay=args.response_delay,
         )
 
     # Run simulator

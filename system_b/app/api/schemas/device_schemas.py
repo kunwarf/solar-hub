@@ -44,6 +44,10 @@ class DeviceSelfRegisterResponse(BaseModel):
     message: str = Field(..., description="Human-readable message")
     polling_interval_ms: int = Field(default=5000, description="Recommended polling interval in milliseconds")
     is_claimed: bool = Field(default=False, description="Whether device is claimed by a user")
+    accepts_identity: bool = Field(
+        default=True,
+        description="The device server understands a logger announcing its serial on connect (frame 0x07)",
+    )
 
     model_config = ConfigDict(from_attributes=True)
 

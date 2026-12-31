@@ -21,6 +21,9 @@ if TYPE_CHECKING:
 
 # Serial bridge framing constants
 _MSG_HELLO = 0x06
+# A Modbus data logger announcing its serial.  Same layout as HELLO, but the
+# connection then carries plain Modbus TCP.
+_MSG_LOGGER_IDENTITY = 0x07
 
 logger = logging.getLogger(__name__)
 
@@ -160,8 +163,17 @@ class ConnectionManager:
                 identified = await self._identify_from_hello(connection)
                 if identified:
                     connection.bridged = True
+            elif first_byte == bytes([_MSG_LOGGER_IDENTITY]):
+                serial = await self._read_announced_serial(connection)
+                if serial:
+                    connection.logger_serial = serial.upper().replace("-", "").replace(" ", "")
+                    logger.info(
+                        f"Data logger {connection.logger_serial} announced itself "
+                        f"on {connection.remote_addr}"
+                    )
+                identified = await self._identify_device(connection)
             else:
-                if first_byte and first_byte[0] != _MSG_HELLO:
+                if first_byte:
                     logger.warning(
                         f"Unexpected initial byte from {connection.remote_addr}: "
                         f"{first_byte.hex()} — falling back to probe identification"
@@ -289,6 +301,32 @@ class ConnectionManager:
 
         return None
 
+    async def _read_announced_serial(self, connection: TCPConnection) -> Optional[str]:
+        """Read the length and serial that follow a HELLO or identity byte."""
+        try:
+            length_bytes = await connection.read(4, timeout=5.0)
+            payload_len = struct.unpack(">I", length_bytes)[0]
+
+            if payload_len == 0 or payload_len > 256:
+                logger.warning(
+                    f"Invalid HELLO payload length {payload_len} from "
+                    f"{connection.remote_addr}"
+                )
+                return None
+
+            serial_bytes = await connection.read(payload_len, timeout=5.0)
+            serial_number = serial_bytes.decode("utf-8", errors="replace").strip()
+
+            if not serial_number:
+                logger.warning(
+                    f"Empty serial number in HELLO from {connection.remote_addr}"
+                )
+                return None
+            return serial_number
+        except Exception as e:
+            logger.warning(f"Could not read serial from {connection.remote_addr}: {e}")
+            return None
+
     async def _identify_from_hello(
         self,
         connection: TCPConnection,
@@ -306,25 +344,8 @@ class ConnectionManager:
             IdentifiedDevice if successful, None otherwise.
         """
         try:
-            # Read 4-byte length field (already consumed the 0x06 type byte)
-            length_bytes = await connection.read(4, timeout=5.0)
-            payload_len = struct.unpack(">I", length_bytes)[0]
-
-            if payload_len == 0 or payload_len > 256:
-                logger.warning(
-                    f"Invalid HELLO payload length {payload_len} from "
-                    f"{connection.remote_addr}"
-                )
-                return None
-
-            # Read serial number
-            serial_bytes = await connection.read(payload_len, timeout=5.0)
-            serial_number = serial_bytes.decode("utf-8", errors="replace").strip()
-
+            serial_number = await self._read_announced_serial(connection)
             if not serial_number:
-                logger.warning(
-                    f"Empty serial number in HELLO from {connection.remote_addr}"
-                )
                 return None
 
             logger.info(

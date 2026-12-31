@@ -159,6 +159,7 @@ class TestProcessPendingCommands:
         worker.set_mark_completed(AsyncMock())
 
         await worker._process_pending_commands()
+        await worker.wait_idle()
 
         mock_executor.execute.assert_called_once()
 
@@ -215,7 +216,7 @@ class TestExecuteCommand:
 
     @pytest.mark.asyncio
     async def test_execute_handles_mark_sent_failure(self, worker, sample_command):
-        """Test execute handles mark_sent failure gracefully."""
+        """A command that could not be claimed must not run: it stays pending."""
         mock_executor = AsyncMock()
         mock_executor.execute = AsyncMock(return_value={"success": True})
         mock_mark_sent = AsyncMock(side_effect=Exception("DB error"))
@@ -226,6 +227,7 @@ class TestExecuteCommand:
 
         # Should not raise
         await worker._execute_command(sample_command)
+        mock_executor.execute.assert_not_called()
 
 
 class TestExpireStale:

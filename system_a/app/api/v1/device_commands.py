@@ -282,7 +282,7 @@ async def update_device_settings(
                 "updated_by_email": str(current_user.email),
             },
             device_serial=device.serial_number,  # Pass serial for direct lookup in System B
-            priority=8,  # High priority for settings updates
+            priority=4,  # Lower runs first: saves go before reads (7)
             expires_in_minutes=10,
         )
 
