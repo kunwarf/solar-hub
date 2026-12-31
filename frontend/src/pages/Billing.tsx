@@ -35,6 +35,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { toast } from "@/hooks/use-toast";
+import { useUserRole } from "@/contexts/UserRoleContext";
 import { useBillingConfig } from "@/hooks/use-billing-config";
 import { useNetMetering } from "@/hooks/use-net-metering";
 import { WhatIfCalculator } from "@/components/billing/WhatIfCalculator";
@@ -309,6 +310,8 @@ const BillingPage = () => {
     }
   };
 
+  const canChange = useUserRole().hasPermission("edit_settings");   // viewers only look
+
   const handleRecalculateBilling = async () => {
     if (!siteId) {
       toast({
@@ -424,15 +427,15 @@ const BillingPage = () => {
             <RefreshCw className="w-4 h-4" />
             Refresh Data
           </Button>
-          <Button
+          {canChange && <Button
             onClick={handleRecalculateBilling}
             className="gap-2 bg-blue-600 hover:bg-blue-700"
             disabled={!siteId}
           >
             <Calendar className="w-4 h-4" />
             Recalculate Billing
-          </Button>
-          <Button
+          </Button>}
+          {canChange && <Button
             onClick={() => {
               console.log('[Billing] Configure Billing button clicked, siteId:', siteId);
               navigate(siteId ? `/billing/settings?site_id=${siteId}` : "/billing/settings");
@@ -442,7 +445,7 @@ const BillingPage = () => {
           >
             <Settings2 className="w-4 h-4" />
             Configure Billing
-          </Button>
+          </Button>}
         </motion.div>
 
         {/* Current Period Info */}

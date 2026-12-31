@@ -1,6 +1,7 @@
 """
 Site management API endpoints.
 """
+from dataclasses import replace
 from typing import Optional
 from uuid import UUID
 
@@ -87,20 +88,33 @@ def map_disco_provider(disco: Optional[str]) -> Optional[DiscoProvider]:
     """Map string to DiscoProvider enum."""
     if disco is None:
         return None
-    mapping = {
-        'lesco': DiscoProvider.LESCO,
-        'fesco': DiscoProvider.FESCO,
-        'iesco': DiscoProvider.IESCO,
-        'gepco': DiscoProvider.GEPCO,
-        'mepco': DiscoProvider.MEPCO,
-        'pesco': DiscoProvider.PESCO,
-        'hesco': DiscoProvider.HESCO,
-        'sepco': DiscoProvider.SEPCO,
-        'qesco': DiscoProvider.QESCO,
-        'tesco': DiscoProvider.TESCO,
-        'kelectric': DiscoProvider.KELECTRIC,
-    }
-    return mapping.get(disco)
+    return DiscoProvider.KE if disco == 'kelectric' else DiscoProvider(disco.upper())
+
+
+def disco_code(disco: Optional[DiscoProvider]) -> Optional[str]:
+    """The name the API uses for a DISCO, the reverse of map_disco_provider."""
+    if disco is None:
+        return None
+    return 'kelectric' if disco == DiscoProvider.KE else disco.value.lower()
+
+
+def configuration_from_request(
+    request: SiteConfigurationSchema,
+    current: Optional[SiteConfiguration] = None,
+) -> SiteConfiguration:
+    """Site configuration with the requested values.
+
+    A stored configuration keeps what the request does not name. Some of it, such
+    as the installer, is not part of this API.
+    """
+    values = request.model_dump(exclude_unset=current is not None)
+    if 'grid_connection_type' in values:
+        values['grid_connection_type'] = map_grid_connection(values['grid_connection_type'])
+    if 'disco_provider' in values:
+        values['disco_provider'] = map_disco_provider(values['disco_provider'])
+    if 'reference_number' in values:
+        values['consumer_reference'] = values.pop('reference_number')
+    return replace(current, **values) if current else SiteConfiguration(**values)
 
 
 def site_to_response(site: Site) -> SiteResponse:
@@ -128,9 +142,10 @@ def site_to_response(site: Site) -> SiteResponse:
             battery_count=config.battery_count or 0,
             grid_connection_type=config.grid_connection_type.value,
             net_metering_enabled=config.net_metering_enabled,
-            disco_provider=config.disco_provider.value if config.disco_provider else None,
+            sanctioned_load_kw=config.sanctioned_load_kw,
+            disco_provider=disco_code(config.disco_provider),
             tariff_category=config.tariff_category,
-            reference_number=config.reference_number,
+            reference_number=config.consumer_reference,
         )
 
     return SiteResponse(
@@ -192,34 +207,19 @@ async def create_site(
 
     # Create address
     address = Address(
-        street=request.address.street,
+        street_address=request.address.street or "",
         city=request.address.city,
-        state=request.address.state,
+        province=request.address.state or "Punjab",
         postal_code=request.address.postal_code,
         country=request.address.country,
-    )
-
-    # Create geo location
-    geo_location = GeoLocation(
-        latitude=request.geo_location.latitude,
-        longitude=request.geo_location.longitude,
+        geo_location=GeoLocation(
+            latitude=request.geo_location.latitude,
+            longitude=request.geo_location.longitude,
+        ),
     )
 
     # Create configuration
-    config = SiteConfiguration(
-        system_capacity_kw=request.configuration.system_capacity_kw,
-        panel_count=request.configuration.panel_count,
-        panel_wattage=request.configuration.panel_wattage,
-        inverter_capacity_kw=request.configuration.inverter_capacity_kw,
-        inverter_count=request.configuration.inverter_count,
-        battery_capacity_kwh=request.configuration.battery_capacity_kwh,
-        battery_count=request.configuration.battery_count,
-        grid_connection_type=map_grid_connection(request.configuration.grid_connection_type),
-        net_metering_enabled=request.configuration.net_metering_enabled,
-        disco_provider=map_disco_provider(request.configuration.disco_provider),
-        tariff_category=request.configuration.tariff_category,
-        reference_number=request.configuration.reference_number,
-    )
+    config = configuration_from_request(request.configuration)
 
     # Determine site type based on configuration
     site_type = SiteType.COMMERCIAL
@@ -232,9 +232,8 @@ async def create_site(
     site = Site(
         organization_id=request.organization_id,
         name=request.name,
-        description=request.description,
+        notes=request.description,
         address=address,
-        geo_location=geo_location,
         timezone=request.timezone,
         site_type=site_type,
         configuration=config,
@@ -396,7 +395,7 @@ async def update_site(
     if request.name is not None:
         site.name = request.name
     if request.description is not None:
-        site.description = request.description
+        site.notes = request.description
 
     if request.address is not None:
         # Preserve existing geo_location if not provided separately
@@ -433,20 +432,7 @@ async def update_site(
         site.timezone = request.timezone
 
     if request.configuration is not None:
-        site.configuration = SiteConfiguration(
-            system_capacity_kw=request.configuration.system_capacity_kw,
-            panel_count=request.configuration.panel_count,
-            panel_wattage=request.configuration.panel_wattage,
-            inverter_capacity_kw=request.configuration.inverter_capacity_kw,
-            inverter_count=request.configuration.inverter_count,
-            battery_capacity_kwh=request.configuration.battery_capacity_kwh,
-            battery_count=request.configuration.battery_count,
-            grid_connection_type=map_grid_connection(request.configuration.grid_connection_type),
-            net_metering_enabled=request.configuration.net_metering_enabled,
-            disco_provider=map_disco_provider(request.configuration.disco_provider),
-            tariff_category=request.configuration.tariff_category,
-            reference_number=request.configuration.reference_number,
-        )
+        site.configuration = configuration_from_request(request.configuration, site.configuration)
 
     site.mark_updated()
     updated_site = await uow.sites.update(site)

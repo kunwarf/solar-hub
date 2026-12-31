@@ -8,7 +8,8 @@ from datetime import datetime, timezone, timedelta
 from typing import List, Optional, Dict, Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import select, update, delete, func, and_, or_, desc
+from sqlalchemy import select, update, delete, func, and_, or_, desc, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models.telemetry_model import DeviceCommandsModel
@@ -630,6 +631,59 @@ class CommandRepository:
         models = result.scalars().all()
 
         return [self._model_to_entity(m) for m in models]
+
+    async def get_setting_saves(
+        self,
+        device_id: UUID,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """
+        Finished update_settings commands of a device, newest first.
+
+        Commands are kept for good, so they are the change history.
+        """
+        c = DeviceCommandsModel
+        rows = await self._session.execute(
+            select(
+                c.id, c.status, c.created_at, c.completed_at,
+                c.command_params.label("params"), c.result, c.error_message,
+            )
+            .where(
+                c.device_id == device_id,
+                c.command_type == "update_settings",
+                c.status.in_(["completed", "failed", "timeout"]),
+            )
+            .order_by(desc(c.created_at))
+            .limit(limit)
+            .offset(offset)
+        )
+        return [dict(row) for row in rows.mappings()]
+
+    async def get_last_setting_saves(self, device_id: UUID) -> List[Dict[str, Any]]:
+        """The last time each setting of a device was written, and by whom."""
+        rows = await self._session.execute(
+            text("""
+                SELECT DISTINCT ON (s.key)
+                    s.key,
+                    CASE WHEN s.value->>'status' = 'saved'
+                         THEN s.value->'value' ELSE s.value->'requested' END AS value,
+                    s.value->>'status' = 'saved' AS confirmed,
+                    COALESCE(c.completed_at, c.created_at) AS at,
+                    c.command_params - 'settings' AS params
+                FROM device_commands c
+                CROSS JOIN LATERAL jsonb_each(
+                    CASE WHEN jsonb_typeof(c.result->'results') = 'object'
+                         THEN c.result->'results' ELSE '{}'::jsonb END
+                ) s
+                WHERE c.device_id = :device_id
+                  AND c.command_type = 'update_settings'
+                  AND s.value->>'status' IN ('saved', 'not_confirmed')
+                ORDER BY s.key, c.created_at DESC
+            """).columns(value=JSONB, params=JSONB),
+            {"device_id": device_id},
+        )
+        return [dict(row) for row in rows.mappings()]
 
     async def get_site_commands(
         self,

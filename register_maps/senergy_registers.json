@@ -1016,10 +1016,10 @@
     "size": 1,
     "unit": "W",
     "min": 0,
-    "max": 5000,
     "step": 100,
     "suggested_display_precision": 0,
-    "mode": "slider"
+    "mode": "slider",
+    "max_from": "rated_power_w"
   },
   {
     "id": "charger_end_soc_1",
@@ -1079,10 +1079,10 @@
     "size": 1,
     "unit": "W",
     "min": 0,
-    "max": 5000,
     "step": 100,
     "suggested_display_precision": 0,
-    "mode": "slider"
+    "mode": "slider",
+    "max_from": "rated_power_w"
   },
   {
     "id": "discharge_end_soc_1",
@@ -1142,10 +1142,10 @@
     "size": 1,
     "unit": "W",
     "min": 0,
-    "max": 5000,
     "step": 100,
     "suggested_display_precision": 0,
-    "mode": "slider"
+    "mode": "slider",
+    "max_from": "rated_power_w"
   },
   {
     "id": "charger_end_soc_2",
@@ -1205,10 +1205,10 @@
     "size": 1,
     "unit": "W",
     "min": 0,
-    "max": 5000,
     "step": 100,
     "suggested_display_precision": 0,
-    "mode": "slider"
+    "mode": "slider",
+    "max_from": "rated_power_w"
   },
   {
     "id": "discharge_end_soc_2",
@@ -1268,10 +1268,10 @@
     "size": 1,
     "unit": "W",
     "min": 0,
-    "max": 5000,
     "step": 100,
     "suggested_display_precision": 0,
-    "mode": "slider"
+    "mode": "slider",
+    "max_from": "rated_power_w"
   },
   {
     "id": "charger_end_soc_3",
@@ -1331,10 +1331,10 @@
     "size": 1,
     "unit": "W",
     "min": 0,
-    "max": 5000,
     "step": 100,
     "suggested_display_precision": 0,
-    "mode": "slider"
+    "mode": "slider",
+    "max_from": "rated_power_w"
   },
   {
     "id": "discharge_end_soc_3",
@@ -1428,10 +1428,10 @@
     "ha_config": true,
     "unit": "W",
     "min": 0,
-    "max": 5000,
     "step": 100,
     "suggested_display_precision": 0,
-    "mode": "slider"
+    "mode": "slider",
+    "max_from": "rated_power_w"
   },
   {
     "id": "capacity_of_grid_charger_end",
@@ -1460,10 +1460,10 @@
     "ha_config": true,
     "unit": "W",
     "min": 0,
-    "max": 5000,
     "step": 100,
     "suggested_display_precision": 0,
-    "mode": "slider"
+    "mode": "slider",
+    "max_from": "rated_power_w"
   },
   {
     "id": "capacity_of_charger_end_soc_",
@@ -1492,10 +1492,10 @@
     "ha_config": true,
     "unit": "W",
     "min": 0,
-    "max": 5000,
     "step": 100,
     "suggested_display_precision": 0,
-    "mode": "slider"
+    "mode": "slider",
+    "max_from": "rated_power_w"
   },
   {
     "id": "capacity_of_discharger_end_eod_",
@@ -1528,6 +1528,37 @@
     }
   },
   {
+    "id": "grid_tied_stop_discharge_soc",
+    "name": "Stop using the battery at (grid on)",
+    "addr": 8522,
+    "type": "U16",
+    "rw": "RW",
+    "kind": "holding",
+    "size": 1,
+    "unit": "%",
+    "min": 0,
+    "max": 100,
+    "comment": "0x214A, from third-party projects for the same OEM; not in the V4.21 document",
+    "locked": "Read-only: register 0x214A is not in the vendor document and has not been tested on a real unit yet",
+    "poll": false
+  },
+  {
+    "id": "time_based_control_enable",
+    "name": "Follow the charging schedule",
+    "addr": 8524,
+    "type": "U16",
+    "rw": "RW",
+    "kind": "holding",
+    "size": 1,
+    "enum": {
+      "0x0000": "Disable",
+      "0x0001": "Enable"
+    },
+    "comment": "0x214C, from third-party projects for the same OEM; not in the V4.21 document",
+    "locked": "Read-only: register 0x214C is not in the vendor document and has not been tested on a real unit yet",
+    "poll": false
+  },
+  {
     "id": "off_grid_start_up_battery_capacity",
     "name": "Off-grid start-up battery capacity",
     "addr": 8479,
@@ -1557,7 +1588,8 @@
     "step": 1,
     "suggested_display_precision": 0,
     "mode": "box",
-    "comment": "1–247 (default 1)"
+    "comment": "1–247 (default 1)",
+    "locked": "Read-only: changing the inverter's Modbus address breaks communication with the data logger"
   },
   {
     "id": "power_limit_mode",
@@ -1570,7 +1602,8 @@
     "enum": {
       "0x0000": "CT on Grid (Meter on Grid)",
       "0x0001": "CT on Load (Meter on Load)"
-    }
+    },
+    "comment": "0x30B5 meter/CT location: 0 = on grid side, 1 = on load side (not an on/off switch)"
   },
   {
     "id": "maximum_feed_in_grid_power",
@@ -1583,11 +1616,11 @@
     "ha_config": true,
     "unit": "W",
     "min": 0,
-    "max": 20000,
     "step": 100,
     "suggested_display_precision": 0,
     "mode": "slider",
-    "comment": "High/Low 16-bit words; model-dependent max"
+    "comment": "0x30B9-0x30BA U32, high word first; limit is rated power 0x1A46 (V4.21: max range limited by model)",
+    "max_from": "rated_power_w"
   },
   {
     "id": "inverter_control",
@@ -1614,9 +1647,9 @@
     "ha_config": true,
     "unit": "V",
     "scale": 0.1,
-    "min": 400,
-    "max": 600,
-    "step": 1,
+    "min": 40,
+    "max": 60,
+    "step": 0.1,
     "suggested_display_precision": 1,
     "mode": "box",
     "comment": "0x2113 — minimum battery voltage during discharge"
@@ -1632,9 +1665,9 @@
     "ha_config": true,
     "unit": "V",
     "scale": 0.1,
-    "min": 400,
-    "max": 600,
-    "step": 1,
+    "min": 40,
+    "max": 60,
+    "step": 0.1,
     "suggested_display_precision": 1,
     "mode": "box",
     "comment": "0x2114 — maximum battery voltage during charge"

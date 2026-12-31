@@ -30,11 +30,13 @@ export function SettingsHub({
   isSectionDirty,
   onOpenGroup,
   onBack,
+  right,
 }: {
   profile: DeviceProfile;
   isSectionDirty: (sectionId: string) => boolean;
   onOpenGroup: (id: string) => void;
   onBack: () => void;
+  right?: React.ReactNode;
 }) {
   const [query, setQuery] = useState("");
   const q = query.trim().toLowerCase();
@@ -49,7 +51,7 @@ export function SettingsHub({
 
   return (
     <div className="min-h-screen pb-16">
-      <ScreenHeader onBack={onBack} title="All settings" subtitle={profile.name} />
+      <ScreenHeader onBack={onBack} title="All settings" subtitle={profile.name} right={right} />
       <main className="max-w-3xl mx-auto px-4 sm:px-6 py-6 flex flex-col gap-4">
         <div className="relative">
           <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />

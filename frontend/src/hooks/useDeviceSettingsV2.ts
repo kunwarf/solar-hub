@@ -30,8 +30,29 @@ export interface UseDeviceSettingsV2Options {
   deviceId: string;
 }
 
+/** What happened to one setting of an update (System B `results`). */
+export interface SettingResult {
+  status: "saved" | "rejected" | "not_confirmed" | "not_written" | "rolled_back";
+  value: any;
+  error: string | null;
+}
+
+/** An update that did not save everything, with the outcome per setting. */
+export class SettingsUpdateError extends Error {
+  constructor(
+    message: string,
+    readonly results: Record<string, SettingResult> = {},
+  ) {
+    super(message);
+  }
+}
+
 export interface UseDeviceSettingsV2Return {
   settings: Record<string, any>;
+  /** Settings the server reports as read-only for now. */
+  lockedKeys: Set<string>;
+  /** Settings a read has finished for, whether or not it brought a value. */
+  triedKeys: Set<string>;
   loadedKeys: Set<string>;
   inFlightKeys: Set<string>;
   isOffline: boolean;
@@ -41,9 +62,14 @@ export interface UseDeviceSettingsV2Return {
   /** Fetch the given keys.  Deduplicates against already-loaded and
    *  in-flight sets.  Resolves once the underlying command completes. */
   fetch: (keys: string[], opts?: { forceRefresh?: boolean }) => Promise<void>;
-  /** Write the given patch to the device.  Merges into `settings` on
-   *  success. Throws on failure so callers can toast. */
-  update: (patch: Record<string, any>) => Promise<void>;
+  /** Write the given patch to the device.  `settings` takes the values read
+   *  back from the device.  Throws SettingsUpdateError when anything was not
+   *  saved. */
+  /** `send` replaces the plain save, e.g. to approve a plan. */
+  update: (
+    patch: Record<string, any>,
+    send?: () => Promise<{ command_id: string }>,
+  ) => Promise<void>;
   /** Re-fetch every key currently in loadedKeys. */
   refresh: () => Promise<void>;
 }
@@ -55,6 +81,8 @@ export function useDeviceSettingsV2(
 
   const [settings, setSettings] = useState<Record<string, any>>({});
   const [loadedKeys, setLoadedKeys] = useState<Set<string>>(new Set());
+  const [lockedKeys, setLockedKeys] = useState<Set<string>>(new Set());
+  const [triedKeys, setTriedKeys] = useState<Set<string>>(new Set());
   const [inFlightKeys, setInFlightKeys] = useState<Set<string>>(new Set());
   const [isOffline, setIsOffline] = useState(false);
   const [isUpdating, setIsUpdating] = useState(false);
@@ -94,6 +122,8 @@ export function useDeviceSettingsV2(
         if (status.status === "completed" && status.result?.settings) {
           const returned = status.result.settings as Record<string, any>;
           setSettings((prev) => ({ ...prev, ...returned }));
+          const locked = Object.keys(status.result.read_only ?? {});
+          if (locked.length > 0) setLockedKeys((prev) => new Set([...prev, ...locked]));
           Object.keys(returned).forEach((k) => loadedRef.current.add(k));
           setLoadedKeys(new Set(loadedRef.current));
           setLastSyncedAt(new Date().toISOString());
@@ -113,27 +143,40 @@ export function useDeviceSettingsV2(
       } finally {
         needed.forEach((k) => inFlightRef.current.delete(k));
         setInFlightKeys(new Set(inFlightRef.current));
+        setTriedKeys((prev) => new Set([...prev, ...needed]));
       }
     },
     [deviceId],
   );
 
   const update = useCallback(
-    async (patch: Record<string, any>) => {
+    async (patch: Record<string, any>, send?: () => Promise<{ command_id: string }>) => {
       setIsUpdating(true);
       setError(null);
       try {
-        const resp = await deviceCommandsService.updateSettings(deviceId, patch, true);
+        const resp = send
+          ? await send()
+          : await deviceCommandsService.updateSettings(deviceId, patch, true);
         const status = await deviceCommandsService.waitForCommand(
           deviceId,
           resp.command_id,
-          30_000,
+          90_000,
           2_000,
         );
+        const results = (status.result?.results ?? {}) as Record<string, SettingResult>;
+        // Take over what the device now holds, also after a partial failure.
+        const readBack = Object.fromEntries(
+          Object.entries(results)
+            .filter(([, r]) => r.value !== null && r.value !== undefined)
+            .map(([k, r]) => [k, r.value]),
+        );
+        setSettings((prev) => ({ ...prev, ...readBack }));
         if (status.status !== "completed") {
-          throw new Error(status.error || `Update returned status=${status.status}`);
+          throw new SettingsUpdateError(
+            status.error || `Update returned status=${status.status}`,
+            results,
+          );
         }
-        setSettings((prev) => ({ ...prev, ...patch }));
         Object.keys(patch).forEach((k) => loadedRef.current.add(k));
         setLoadedKeys(new Set(loadedRef.current));
         setLastSyncedAt(new Date().toISOString());
@@ -158,6 +201,8 @@ export function useDeviceSettingsV2(
 
   return {
     settings,
+    lockedKeys,
+    triedKeys,
     loadedKeys,
     inFlightKeys,
     isOffline,

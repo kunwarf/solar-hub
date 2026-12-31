@@ -76,6 +76,18 @@ class SQLAlchemySiteRepository(SiteRepository):
         models = result.scalars().all()
         return [m.to_domain() for m in models]
 
+    async def list_in_service(self) -> List[Site]:
+        """All sites of all organizations, except those taken out of service.
+
+        Not only ACTIVE ones: a new site stays PENDING_SETUP until somebody changes it.
+        """
+        result = await self._session.execute(
+            select(SiteModel).where(
+                SiteModel.status != SiteStatus.DECOMMISSIONED
+            ).order_by(SiteModel.id)
+        )
+        return [m.to_domain() for m in result.scalars().all()]
+
     async def search_by_name(
         self,
         organization_id: UUID,

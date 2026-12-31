@@ -7,7 +7,7 @@ state tracking, and coordination with polling.
 import asyncio
 import logging
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Set
 from uuid import UUID, uuid4
 
 from ..config import DeviceServerSettings, get_device_server_settings
@@ -84,6 +84,26 @@ class DeviceManager:
         Returns:
             UUID of the added device.
         """
+        device_id = await self._store_device(connection, identified, protocol)
+
+        # Outside the lock: this calls the database and System A, and one slow
+        # answer must not hold up every other device.
+        device_state = self._devices.get(device_id)
+        if device_state and self._on_device_added:
+            try:
+                await self._on_device_added(device_id, device_state)
+            except Exception as e:
+                logger.error(f"Error in on_device_added callback: {e}")
+
+        return device_id
+
+    async def _store_device(
+        self,
+        connection: TCPConnection,
+        identified: IdentifiedDevice,
+        protocol: ProtocolDefinition,
+    ) -> UUID:
+        """Create the device's state and adapter, or give it the new connection."""
         async with self._lock:
             # Check if device already exists by serial
             if identified.serial_number in self._devices_by_serial:
@@ -113,7 +133,10 @@ class DeviceManager:
                 poll_interval=protocol.polling.default_interval,
                 model=identified.model,
                 manufacturer=identified.manufacturer,
-                extra_data=identified.extra_data or {},
+                extra_data={
+                    **(identified.extra_data or {}),
+                    "logger_serial": connection.logger_serial,
+                },
             )
 
             # Create adapter
@@ -135,13 +158,6 @@ class DeviceManager:
             # Mark as online
             device_state.mark_online()
             device_state.identified_at = datetime.now(timezone.utc)
-
-            # Trigger callback
-            if self._on_device_added:
-                try:
-                    await self._on_device_added(device_id, device_state)
-                except Exception as e:
-                    logger.error(f"Error in on_device_added callback: {e}")
 
             return device_id
 
@@ -176,6 +192,7 @@ class DeviceManager:
             del self._devices_by_connection[device_state.connection_id]
 
         # Update state
+        device_state.extra_data["logger_serial"] = connection.logger_serial
         device_state.connection_id = connection.connection_id
         device_state.remote_addr = connection.remote_addr
         device_state.consecutive_failures = 0
@@ -190,14 +207,6 @@ class DeviceManager:
         self._devices_by_connection[connection.connection_id] = device_id
 
         logger.info(f"Updated connection for device {device_id}")
-
-        # Trigger device added callback to restart polling
-        # This is critical for reconnections - polling must be restarted
-        if self._on_device_added:
-            try:
-                await self._on_device_added(device_id, device_state)
-            except Exception as e:
-                logger.error(f"Error in on_device_added callback during reconnection: {e}")
 
     async def remove_device(self, device_id: UUID) -> None:
         """
@@ -342,6 +351,34 @@ class DeviceManager:
                 return device_state
 
         return None
+
+    def get_connected_serials(self, exclude: Set[UUID] = frozenset()) -> List[str]:
+        """
+        Serials (own and data logger) of the devices held by this process.
+
+        Args:
+            exclude: Device ids to leave out.
+        """
+        return [
+            serial
+            for device_id, state in self._devices.items()
+            if device_id not in exclude
+            for serial in {state.serial_number, state.data_logger_serial}
+            if serial
+        ]
+
+    def assign_logger(self, device_id: UUID, logger_serial: str) -> None:
+        """
+        Set a device's data logger, taking it from any other device.
+
+        After an inverter swap the old inverter's state may still be here;
+        commands for the logger must not reach it.
+        """
+        for other_id, state in self._devices.items():
+            if other_id == device_id:
+                state.data_logger_serial = logger_serial
+            elif state.data_logger_serial == logger_serial:
+                state.data_logger_serial = None
 
     def get_device_by_connection(
         self,

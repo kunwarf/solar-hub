@@ -50,6 +50,9 @@ import {
   Loader2,
 } from 'lucide-react';
 
+const MAX_LOAD_KW = 500;
+const positive = (text: string) => Number(text) > 0;
+
 const TariffSettings = () => {
   const { toast } = useToast();
   const [searchParams] = useSearchParams();
@@ -62,6 +65,16 @@ const TariffSettings = () => {
 
   const [isSaving, setIsSaving] = useState(false);
   const [site, setSite] = useState<Site | null>(null);
+  // As typed. Empty until known: goals use it as the export limit, so it is never guessed.
+  const [load, setLoad] = useState('');
+  // Asked only while the site has no system details, which the server needs to store the rest.
+  const [system, setSystem] = useState({ panels: '', panelWatts: '', inverterKw: '', batteryKwh: '' });
+  const needsSystem = !!site && !site.configuration;
+  const systemValid = Number.isInteger(Number(system.panels)) &&
+    [system.panels, system.panelWatts, system.inverterKw].every(positive) && Number(system.batteryKwh) >= 0;
+  const loadValid = load === ''
+    ? !site?.configuration?.sanctioned_load_kw
+    : positive(load) && Number(load) <= MAX_LOAD_KW;
 
   // Test calculation state
   const [testUnits, setTestUnits] = useState(350);
@@ -85,10 +98,17 @@ const TariffSettings = () => {
         setSite(loadedSite);
         // Pre-populate local tariff config from site configuration
         const cfg = loadedSite.configuration;
-        if (cfg.disco_provider) {
-          updateConfig({ disco: cfg.disco_provider as DiscoCode });
+        if (cfg) {
+          updateConfig({ netMeteringEnabled: cfg.net_metering_enabled });
         }
-        if (cfg.tariff_category) {
+        if (cfg?.sanctioned_load_kw) {
+          setLoad(String(cfg.sanctioned_load_kw));
+          updateConfig({ sanctionedLoad: cfg.sanctioned_load_kw });
+        }
+        if (cfg?.disco_provider) {
+          updateConfig({ disco: cfg.disco_provider.toUpperCase() as DiscoCode });
+        }
+        if (cfg?.tariff_category) {
           updateConfig({ consumerCategory: cfg.tariff_category as ConsumerCategory });
         }
       }
@@ -105,19 +125,28 @@ const TariffSettings = () => {
       // Save disco_provider + tariff_category to backend if we have a site
       if (site) {
         const existingCfg = site.configuration;
-        await sitesService.updateSite(site.id, {
+        const result = await sitesService.updateSite(site.id, {
           configuration: {
-            system_capacity_kw: existingCfg.system_capacity_kw,
-            panel_count: existingCfg.panel_count,
-            panel_wattage: existingCfg.panel_wattage,
-            inverter_capacity_kw: existingCfg.inverter_capacity_kw,
-            battery_capacity_kwh: existingCfg.battery_capacity_kwh,
-            grid_connection_type: existingCfg.grid_connection_type,
+            ...(existingCfg ? {
+              system_capacity_kw: existingCfg.system_capacity_kw,
+              panel_count: existingCfg.panel_count,
+              panel_wattage: existingCfg.panel_wattage,
+              inverter_capacity_kw: existingCfg.inverter_capacity_kw,
+            } : {
+              system_capacity_kw: Number(system.panels) * Number(system.panelWatts) / 1000,
+              panel_count: Number(system.panels),
+              panel_wattage: Number(system.panelWatts),
+              inverter_capacity_kw: Number(system.inverterKw),
+              battery_capacity_kwh: Number(system.batteryKwh) || null,
+            }),
+            ...(load !== '' && { sanctioned_load_kw: Number(load) }),
             net_metering_enabled: config.netMeteringEnabled,
             disco_provider: config.disco,
             tariff_category: config.consumerCategory,
           } as any,
         });
+        if (!result.success) throw new Error(result.error);
+        if (result.site) setSite(result.site);
       }
       toast({
         title: 'Tariff Settings Saved',
@@ -309,19 +338,69 @@ const TariffSettings = () => {
                 </div>
 
                 <div className="space-y-2">
-                  <Label>Sanctioned Load (kW)</Label>
+                  <Label htmlFor="sanctioned-load">Sanctioned Load (kW)</Label>
                   <Input
+                    id="sanctioned-load"
                     type="number"
-                    min={1}
-                    max={500}
-                    value={config.sanctionedLoad}
-                    onChange={(e) => updateConfig({ sanctionedLoad: parseFloat(e.target.value) || 1 })}
+                    inputMode="decimal"
+                    step="any"
+                    max={MAX_LOAD_KW}
+                    value={load}
+                    aria-invalid={!loadValid}
+                    aria-describedby="sanctioned-load-help"
+                    onChange={(e) => {
+                      setLoad(e.target.value);
+                      if (positive(e.target.value)) updateConfig({ sanctionedLoad: Number(e.target.value) });
+                    }}
                   />
+                  <p id="sanctioned-load-help" className={`text-xs ${loadValid ? 'text-muted-foreground' : 'text-destructive'}`}>
+                    {loadValid
+                      ? 'Printed on your bill. Goals never send more than this to the grid.'
+                      : `Enter a number above 0, up to ${MAX_LOAD_KW}.`}
+                  </p>
                 </div>
               </div>
             </CardContent>
           </Card>
         </motion.div>
+
+        {needsSystem && (
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <SunMedium className="h-5 w-5 text-primary" />
+                Your solar system
+              </CardTitle>
+              <CardDescription>Needed once, before these settings can be saved for your home</CardDescription>
+            </CardHeader>
+            <CardContent className="grid gap-4 sm:grid-cols-2">
+              {([
+                ['panels', 'Number of panels'],
+                ['panelWatts', 'Watts per panel'],
+                ['inverterKw', 'Inverter size (kW)'],
+                ['batteryKwh', 'Battery size (kWh), empty if none'],
+              ] as const).map(([key, label]) => (
+                <div key={key} className="space-y-2">
+                  <Label htmlFor={`system-${key}`}>{label}</Label>
+                  <Input
+                    id={`system-${key}`}
+                    type="number"
+                    inputMode="decimal"
+                    step="any"
+                    min={0}
+                    value={system[key]}
+                    onChange={(e) => setSystem((s) => ({ ...s, [key]: e.target.value }))}
+                  />
+                </div>
+              ))}
+              {!systemValid && (
+                <p className="text-xs text-muted-foreground sm:col-span-2">
+                  Fill in the panels and the inverter to save.
+                </p>
+              )}
+            </CardContent>
+          </Card>
+        )}
 
         {/* Net Metering */}
         <motion.div
@@ -545,7 +624,7 @@ const TariffSettings = () => {
             <RotateCcw className="h-4 w-4 mr-2" />
             Reset to Defaults
           </Button>
-          <Button onClick={handleSave} disabled={isSaving}>
+          <Button onClick={handleSave} disabled={isSaving || !loadValid || (needsSystem && !systemValid)}>
             {isSaving ? (
               <Loader2 className="h-4 w-4 mr-2 animate-spin" />
             ) : (

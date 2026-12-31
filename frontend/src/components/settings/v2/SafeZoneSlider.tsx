@@ -45,6 +45,10 @@ export function SafeZoneSlider({
   const trackRef = useRef<HTMLDivElement | null>(null);
   const pct = ((value - min) / (max - min)) * 100;
   const thumbColor = zoneColor(zones, value);
+  // Draw only the part of each zone that lies within the slider's range.
+  const visibleZones = zones
+    ?.map((z) => ({ ...z, from: Math.max(z.from, min), to: Math.min(z.to, max) }))
+    .filter((z) => z.to > z.from);
   const fmt =
     formatValue ||
     ((v: number) => `${v.toLocaleString ? v.toLocaleString() : v}${unit}`);
@@ -112,8 +116,8 @@ export function SafeZoneSlider({
           ref={trackRef}
           className="relative h-2 rounded-full bg-zinc-200 dark:bg-zinc-800"
         >
-          {zones &&
-            zones.map((z, i) => (
+          {visibleZones &&
+            visibleZones.map((z, i) => (
               <div
                 key={i}
                 className="absolute top-0 h-full first:rounded-l-full last:rounded-r-full"
@@ -125,8 +129,8 @@ export function SafeZoneSlider({
                 }}
               />
             ))}
-          {zones &&
-            zones.map(
+          {visibleZones &&
+            visibleZones.map(
               (z, i) =>
                 i > 0 && (
                   <div

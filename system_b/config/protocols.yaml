@@ -35,6 +35,9 @@ protocols:
       default_interval: 10
       timeout: 5.0
       max_consecutive_failures: 5
+      # Read every 5 minutes: nameplate and settings, lifetime totals.
+      # Daily counters (500, 514-535) stay in every poll.
+      slow_registers: [[0, 499], [506, 507]]
 
     modbus:
       unit_id: 1
@@ -84,6 +87,9 @@ protocols:
       default_interval: 10
       timeout: 5.0
       max_consecutive_failures: 5
+      # Read every 5 minutes: lifetime total, nameplate, settings.
+      # Daily counters (4135, 4155, 4914) stay in every poll.
+      slow_registers: [[4129, 4130], [6656, 6728], [8448, 24577]]
 
     modbus:
       unit_id: 1

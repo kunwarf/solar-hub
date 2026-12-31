@@ -77,6 +77,7 @@ class SystemBTelemetryRepository:
                 site_id=site_id,
                 start_time=start_time,
                 end_time=end_time,
+                whole_hours=True,
             )
 
             # Map System B response to System A domain models

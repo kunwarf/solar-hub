@@ -105,11 +105,11 @@ export const senergyProfile: DeviceProfile = {
           key: "maximum_grid_charge_power",
           label: "Max grid charge power",
           min: 0,
-          max: 5000,
+          max: 12000,
           step: 50,
           unit: " W",
           formatValue: (v) => `${v.toLocaleString()} W`,
-          zones: [zone(0, 500, GRAY), zone(500, 3000, GREEN), zone(3000, 4500, AMBER), zone(4500, 5000, RED)],
+          zones: [zone(0, 500, GRAY), zone(500, 3000, GREEN), zone(3000, 12000, AMBER)],
         },
         {
           key: "capacity_of_grid_charger_end",
@@ -133,11 +133,6 @@ export const senergyProfile: DeviceProfile = {
       description: "Sell excess solar back to the grid",
       fields: [
         {
-          key: "power_limit_mode",
-          type: "toggle",
-          label: "Limit export power (CT-based)",
-        },
-        {
           key: "maximum_feed_in_grid_power",
           label: "Maximum export power",
           min: 0,
@@ -148,9 +143,7 @@ export const senergyProfile: DeviceProfile = {
         },
       ],
       preview: (v) =>
-        v.power_limit_mode
-          ? `Export cap: ${(v.maximum_feed_in_grid_power ?? 0).toLocaleString()} W.`
-          : "Export limit is off — no inverter-side power cap.",
+        `The inverter sends at most ${v.maximum_feed_in_grid_power.toLocaleString()} W to the grid.`,
     },
 
     /* ===================================================================
@@ -169,14 +162,14 @@ export const senergyProfile: DeviceProfile = {
           type: "select",
           destructive: true,
           options: [
-            "Unavailable",
-            "Lead-Acid battery",
-            "PYLON Lithium-ion",
-            "Dyness Lithium-ion",
-            "Aobo Lithium-ion",
-            "UZ Lithium-ion",
-            "VestMoods Lithium-ion",
-            "XinYi Lithium-ion",
+            { value: 0, label: "Unavailable" },
+            { value: 1, label: "Lead-acid" },
+            { value: 2, label: "Pylontech lithium" },
+            { value: 3, label: "Dyness lithium" },
+            { value: 4, label: "Aobo lithium" },
+            { value: 5, label: "UZ lithium" },
+            { value: 6, label: "VestMoods lithium" },
+            { value: 7, label: "XinYi lithium" },
           ],
           reg: "reg 8464",
           description:
@@ -185,6 +178,17 @@ export const senergyProfile: DeviceProfile = {
         { key: "battery_ah_ah_", label: "Battery capacity", type: "number", unit: "Ah", step: 1, reg: "reg 8466" },
         { key: "bms_comm_address", label: "BMS communication address", type: "number", step: 1, reg: "reg 8465" },
         { key: "modbus_address", label: "Modbus address", type: "number", step: 1, reg: "reg 12350" },
+        {
+          key: "power_limit_mode",
+          label: "Meter position",
+          type: "select",
+          destructive: true,
+          options: [
+            { value: 0, label: "On the grid side" },
+            { value: 1, label: "On the load side" },
+          ],
+          description: "Must match where the meter or CT clamp is installed.",
+        },
       ],
     },
 
@@ -214,10 +218,22 @@ export const senergyProfile: DeviceProfile = {
       fields: [
         { key: "off_grid_mode", label: "Off-grid mode", type: "toggle", reg: "reg 8476" },
         {
+          key: "grid_tied_stop_discharge_soc",
+          label: "Keep for outages",
+          type: "number",
+          unit: "%",
+          step: 1,
+          reg: "reg 8522",
+          description: "With the grid on, the battery stops here and the rest is kept for an outage.",
+        },
+        {
           key: "inverter_control",
           label: "Inverter control",
           type: "select",
-          options: ["Power on", "Shut down"],
+          options: [
+            { value: 0, label: "Power on" },
+            { value: 1, label: "Shut down" },
+          ],
           destructive: true,
           description: "Global inverter power switch. Off = grid-tie + backup both stop.",
         },
@@ -233,28 +249,38 @@ export const senergyProfile: DeviceProfile = {
          charge_power_{n}      / discharge_power_{n}        0-5000 W
          charger_end_soc_{n} (note: register spells "charger", not "charge")
          discharge_end_soc_{n}
-       Times are HHMM binary (e.g. 06:30 → 630).  For iteration 2 they
-       surface as numeric fields; time-picker + HHMM↔HH:MM conversion
-       is deferred polish.
+       Times are one HHMM number (06:30 → 630), shown as a clock field.
        =================================================================== */
     chargeSchedule: {
       kind: "fields",
       tier: "default",
       icon: createElement(ArrowDownCircle, { className: "w-5 h-5" }),
       title: "TOU charge windows",
-      description: "Up to 3 daily windows where grid charges the battery. Times are HHMM (e.g. 2300 = 11 PM).",
-      fields: ([1, 2, 3] as const).flatMap<FlatField>((n) => [
+      description: "Up to 3 daily windows where grid charges the battery.",
+      fields: [
+        {
+          key: "time_based_control_enable",
+          label: "Follow these windows",
+          type: "toggle",
+          reg: "reg 8524",
+          description: "Lets the inverter run the windows by itself.",
+        } as FlatField,
+        ...([1, 2, 3] as const).flatMap<FlatField>((n) => [
         {
           key: `charge_frequency_${n}`,
           label: `Window ${n} — Repeat`,
           type: "select",
-          options: ["Once", "Everyday"],
+          options: [
+            { value: 0, label: "Once" },
+            { value: 1, label: "Every day" },
+          ],
         },
-        { key: `charge_start_time_${n}`, label: `Window ${n} — Start (HHMM)`, type: "number", step: 1, unit: "HHMM" },
-        { key: `charge_end_time_${n}`, label: `Window ${n} — End (HHMM)`, type: "number", step: 1, unit: "HHMM" },
+        { key: `charge_start_time_${n}`, label: `Window ${n} — Start`, type: "time" },
+        { key: `charge_end_time_${n}`, label: `Window ${n} — End`, type: "time" },
         { key: `charge_power_${n}`, label: `Window ${n} — Charge power`, type: "number", step: 100, unit: "W" },
         { key: `charger_end_soc_${n}`, label: `Window ${n} — Stop at SOC`, type: "number", step: 1, unit: "%" },
-      ]),
+        ]),
+      ],
     },
 
     dischargeSchedule: {
@@ -268,10 +294,13 @@ export const senergyProfile: DeviceProfile = {
           key: `discharge_frequency_${n}`,
           label: `Window ${n} — Repeat`,
           type: "select",
-          options: ["Once", "Everyday"],
+          options: [
+            { value: 0, label: "Once" },
+            { value: 1, label: "Every day" },
+          ],
         },
-        { key: `discharge_start_time_${n}`, label: `Window ${n} — Start (HHMM)`, type: "number", step: 1, unit: "HHMM" },
-        { key: `discharge_end_time_${n}`, label: `Window ${n} — End (HHMM)`, type: "number", step: 1, unit: "HHMM" },
+        { key: `discharge_start_time_${n}`, label: `Window ${n} — Start`, type: "time" },
+        { key: `discharge_end_time_${n}`, label: `Window ${n} — End`, type: "time" },
         { key: `discharge_power_${n}`, label: `Window ${n} — Discharge power`, type: "number", step: 100, unit: "W" },
         { key: `discharge_end_soc_${n}`, label: `Window ${n} — Stop at SOC`, type: "number", step: 1, unit: "%" },
       ]),
@@ -295,18 +324,17 @@ export const senergyProfile: DeviceProfile = {
       capacity_of_grid_charger_end: 100,
     },
     gridExport: {
-      power_limit_mode: true,
       maximum_feed_in_grid_power: 8000,
     },
     identity: {
-      battery_type_selection: "PYLON Lithium-ion",
+      battery_type_selection: 2,
       battery_ah_ah_: 200,
       bms_comm_address: 1,
       modbus_address: 1,
     },
     limits: {
-      stop_discharge_voltage: 480.0,
-      stop_charge_voltage: 580.0,
+      stop_discharge_voltage: 48.0,
+      stop_charge_voltage: 58.0,
       max_discharge_current: 120.0,
       max_charger_current: 120.0,
       capacity_of_charger_end_soc_: 100,
@@ -315,11 +343,11 @@ export const senergyProfile: DeviceProfile = {
     },
     backup: {
       off_grid_mode: false,
-      inverter_control: "Power on",
+      inverter_control: 0,
     },
     chargeSchedule: Object.fromEntries(
       ([1, 2, 3] as const).flatMap((n) => [
-        [`charge_frequency_${n}`, "Everyday"],
+        [`charge_frequency_${n}`, 1],
         [`charge_start_time_${n}`, 2300 + (n - 1) * 100],
         [`charge_end_time_${n}`, 600 + (n - 1) * 100],
         [`charge_power_${n}`, 2500],
@@ -328,7 +356,7 @@ export const senergyProfile: DeviceProfile = {
     ),
     dischargeSchedule: Object.fromEntries(
       ([1, 2, 3] as const).flatMap((n) => [
-        [`discharge_frequency_${n}`, "Everyday"],
+        [`discharge_frequency_${n}`, 1],
         [`discharge_start_time_${n}`, 1700 + (n - 1) * 100],
         [`discharge_end_time_${n}`, 2100 + (n - 1) * 100],
         [`discharge_power_${n}`, 2500],

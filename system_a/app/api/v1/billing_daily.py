@@ -19,6 +19,8 @@ from ..dependencies import (
     get_unit_of_work,
     require_admin,
 )
+from .billing import can_see_site
+from .devices import check_site_access
 from ..schemas.net_metering_schemas import (
     BillingConfigCreate,
     BillingConfigResponse,
@@ -88,6 +90,7 @@ async def get_site_repo(
     "/config/{site_id}",
     response_model=BillingConfigResponse,
     summary="Get billing configuration",
+    dependencies=[Depends(can_see_site)],
 )
 async def get_billing_config(
     site_id: UUID,
@@ -119,6 +122,8 @@ async def upsert_billing_config(
     uow: UnitOfWork = Depends(get_unit_of_work),
 ):
     """Create or update billing configuration for a site."""
+    await check_site_access(request.site_id, current_user, uow, require_manage=True)
+
     # Build domain objects
     tou_windows = [
         TouWindow(start_hour=w.start_hour, end_hour=w.end_hour)
@@ -160,6 +165,7 @@ async def upsert_billing_config(
     "/running",
     response_model=RunningBillResponse,
     summary="Get running bill to-date",
+    dependencies=[Depends(can_see_site)],
 )
 async def get_running_bill(
     site_id: UUID = Query(..., description="Site ID"),
@@ -274,6 +280,7 @@ async def get_running_bill(
     "/daily",
     response_model=DailySnapshotsListResponse,
     summary="Get daily billing snapshots",
+    dependencies=[Depends(can_see_site)],
 )
 async def get_daily_snapshots(
     site_id: UUID = Query(..., description="Site ID"),
@@ -326,6 +333,7 @@ async def get_daily_snapshots(
     "/months",
     response_model=BillingMonthListResponse,
     summary="List billing months",
+    dependencies=[Depends(can_see_site)],
 )
 async def list_billing_months(
     site_id: UUID = Query(..., description="Site ID"),
@@ -359,6 +367,7 @@ async def list_billing_months(
 async def get_billing_month(
     month_id: UUID,
     current_user: User = Depends(get_current_user),
+    uow: UnitOfWork = Depends(get_unit_of_work),
     nm_repo: SQLAlchemyNetMeteringRepository = Depends(get_net_metering_repo),
 ):
     """Get a specific billing month by ID."""
@@ -369,6 +378,7 @@ async def get_billing_month(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Billing month not found",
         )
+    await check_site_access(month.site_id, current_user, uow)
 
     return _month_to_response(month)
 
@@ -381,6 +391,7 @@ async def get_billing_month(
     "/cycles",
     response_model=BillingCycleListResponse,
     summary="List billing cycles",
+    dependencies=[Depends(can_see_site)],
 )
 async def list_billing_cycles(
     site_id: UUID = Query(..., description="Site ID"),
@@ -414,6 +425,7 @@ async def list_billing_cycles(
 async def get_billing_cycle(
     cycle_id: UUID,
     current_user: User = Depends(get_current_user),
+    uow: UnitOfWork = Depends(get_unit_of_work),
     nm_repo: SQLAlchemyNetMeteringRepository = Depends(get_net_metering_repo),
 ):
     """Get a specific billing cycle by ID."""
@@ -424,6 +436,7 @@ async def get_billing_cycle(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Billing cycle not found",
         )
+    await check_site_access(cycle.site_id, current_user, uow)
 
     return _cycle_to_response(cycle)
 
@@ -436,6 +449,7 @@ async def get_billing_cycle(
     "/summary",
     response_model=BillingSummaryResponse,
     summary="Get current billing summary",
+    dependencies=[Depends(can_see_site)],
 )
 async def get_billing_summary(
     site_id: UUID = Query(..., description="Site ID"),
@@ -571,6 +585,7 @@ async def get_billing_summary(
     "/trend",
     response_model=BillingTrendResponse,
     summary="Get billing trend",
+    dependencies=[Depends(can_see_site)],
 )
 async def get_billing_trend(
     site_id: UUID = Query(..., description="Site ID"),
@@ -591,6 +606,7 @@ async def get_billing_trend(
     "/yearly/{site_id}/{year}",
     response_model=YearlyBillingSummaryResponse,
     summary="Get yearly billing summary",
+    dependencies=[Depends(can_see_site)],
 )
 async def get_yearly_summary(
     site_id: UUID,
@@ -611,6 +627,7 @@ async def get_yearly_summary(
     "/capacity/status",
     response_model=CapacityStatusResponse,
     summary="Get capacity analysis",
+    dependencies=[Depends(can_see_site)],
 )
 async def get_capacity_status(
     site_id: UUID = Query(..., description="Site ID"),
@@ -713,6 +730,8 @@ async def force_close_cycle(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Billing cycle not found",
         )
+
+    await check_site_access(cycle.site_id, current_user, uow, require_manage=True)
 
     if cycle.status.value == "finalized":
         return ForceCycleCloseResponse(

@@ -5,7 +5,7 @@ Handles telemetry ingestion and retrieval.
 """
 import logging
 from datetime import datetime, timezone, timedelta
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -245,6 +245,37 @@ async def get_site_telemetry(
         device_ids=device_ids,
         limit=limit,
     )
+
+
+@router.get(
+    "/import-demand/{site_id}",
+    summary="Get the highest 30-minute import",
+    description="Highest average import of a site over any 30 minutes in a row, from raw readings (kept 7 days).",
+)
+async def get_import_demand(
+    site_id: UUID,
+    start_time: datetime,
+    end_time: datetime,
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    """Get the highest 30-minute import of a site."""
+    return await TelemetryRepository(session).get_import_demand(site_id, start_time, end_time)
+
+
+@router.get(
+    "/hourly/{device_id}",
+    summary="Get hourly averages",
+    description="Hourly averages of several metrics from the hourly summary, as {metric: [[time, value]]}.",
+)
+async def get_hourly_averages(
+    device_id: UUID,
+    start_time: datetime,
+    end_time: datetime,
+    metric: List[str] = Query(..., max_length=20),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, List[Tuple[datetime, float]]]:
+    """Get hourly averages of several metrics in one request."""
+    return await TelemetryRepository(session).get_hourly_averages(device_id, metric, start_time, end_time)
 
 
 @router.get(

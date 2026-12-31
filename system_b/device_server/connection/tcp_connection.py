@@ -67,6 +67,8 @@ class TCPConnection:
         self._device_id: Optional[UUID] = None
         self._protocol_id: Optional[str] = None
         self._serial_number: Optional[str] = None
+        # Serial of the data logger itself, if it announced one on connect
+        self.logger_serial: Optional[str] = None
 
         # Set to True for serial bridge connections (ESP32 sends HELLO on connect)
         self._bridged: bool = False

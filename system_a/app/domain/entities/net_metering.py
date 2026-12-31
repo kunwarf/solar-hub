@@ -4,8 +4,9 @@ Net Metering domain entities.
 Handles 3-month netting cycles, TOU billing, and Pakistan net metering rules.
 Battery is ignored - all logic is based on netting grid imports/exports only.
 """
+from calendar import monthrange
 from dataclasses import dataclass, field
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from typing import Optional, List, Dict, Any
@@ -203,25 +204,15 @@ class BillingConfig(Entity):
         Billing months run from anchor_day to anchor_day-1 of next month.
         Example (anchor=15): Jan 15 - Feb 14
         """
-        year = target_date.year
-        month = target_date.month
-        day = target_date.day
+        def starts(year: int, month: int) -> date:
+            # A short month starts on its last day when it has no anchor day.
+            year, month = year + (month - 1) // 12, (month - 1) % 12 + 1
+            return date(year, month, min(self.anchor_day, monthrange(year, month)[1]))
 
-        if day >= self.anchor_day:
-            # We're in the period that starts this month
-            start = date(year, month, self.anchor_day)
-            # End is anchor_day - 1 of next month
-            if month == 12:
-                end = date(year + 1, 1, self.anchor_day - 1)
-            else:
-                end = date(year, month + 1, self.anchor_day - 1)
-        else:
-            # We're in the period that started last month
-            if month == 1:
-                start = date(year - 1, 12, self.anchor_day)
-            else:
-                start = date(year, month - 1, self.anchor_day)
-            end = date(year, month, self.anchor_day - 1)
+        year, month = target_date.year, target_date.month
+        if target_date < starts(year, month):
+            month -= 1
+        start, end = starts(year, month), starts(year, month + 1) - timedelta(days=1)
 
         return start, end
 

@@ -43,14 +43,24 @@ export interface SliderField {
   reg?: string;
 }
 
+/** One choice of a select field.  `value` is what the device reports and
+ *  accepts: the raw register value, or the option name for Voltronic. */
+export interface SelectOption {
+  value: number | string;
+  label: string;
+}
+
 /** Field displayed as a flat row inside a fields card. */
 export interface FlatField {
   key: string;
   label: string;
-  type: "number" | "select" | "toggle" | "time";
+  /** weekdays: 7 bits, bit 0 is Monday */
+  type: "number" | "select" | "toggle" | "time" | "weekdays";
   unit?: string;
   step?: number;
-  options?: string[];
+  options?: SelectOption[];
+  /** Option for a raw value that holds more than the option itself. */
+  valueForOption?: (raw: any) => number | string;
   destructive?: boolean;
   reg?: string;
   /** Visible only when another field has this value. */
@@ -124,11 +134,14 @@ export interface DeviceProfile {
   name: string;
   /** Optional rating chip next to the name. */
   ratingLabel?: string;
-  /** Optional grounding note surfaced above the home grid — tells the
-   *  user which vendor doc the register mapping was built from. */
+  /** Which vendor doc the register mapping was built from.  For
+   *  developers; not shown to the user. */
   sourceNote?: string;
   /** Strategy options for the special "strategy" home card. */
   strategies: StrategyOption[];
+  /** Turn the raw strategy value into a strategy id.  Needed when the
+   *  register holds more than the strategy itself. */
+  strategyIdFromValue?: (raw: any) => string;
   /** Per-strategy plain-language preview line. */
   strategyPreview: Record<string, string>;
   /** All defined sections, keyed by section id. */

@@ -188,6 +188,10 @@ class RegistrationService:
             description=f"Personal organization for {saved_user.first_name} {saved_user.last_name}",
         )
 
+        # The default name repeats for everyone with the same first name, but the
+        # slug must be unique (max 100 characters).
+        organization.slug = f"{organization.slug[:91]}-{organization.id.hex[:8]}"
+
         saved_org = await uow.organizations.add(organization)
 
         # 5. Create default site

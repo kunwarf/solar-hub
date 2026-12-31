@@ -11,6 +11,8 @@ from .register_metadata import (
     RegisterMetadata,
     RegisterMetadataRegistry,
     get_register_metadata_registry,
+    metadata_from_definition,
+    parse_enum_values,
 )
 
 __all__ = [
@@ -20,4 +22,6 @@ __all__ = [
     "RegisterMetadata",
     "RegisterMetadataRegistry",
     "get_register_metadata_registry",
+    "metadata_from_definition",
+    "parse_enum_values",
 ]

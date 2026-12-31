@@ -40,6 +40,110 @@ export interface CommandStatusResponse {
   updated_at?: string;
 }
 
+export interface SettingAuthor {
+  source: 'user' | 'goal';
+  /** The person, or the name of the goal */
+  name?: string | null;
+  is_me: boolean;
+  reason?: string | null;
+}
+
+export interface SettingChange {
+  key: string;
+  previous?: any;
+  requested?: any;
+  /** Read back from the inverter */
+  value?: any;
+  status: 'saved' | 'rejected' | 'not_confirmed' | 'not_written' | 'rolled_back';
+  error?: string | null;
+}
+
+export interface SettingSave {
+  id: string;
+  at: string;
+  author: SettingAuthor;
+  changes: SettingChange[];
+}
+
+export interface SettingLastWrite {
+  at: string;
+  author: SettingAuthor;
+  value: any;
+  confirmed: boolean;
+}
+
+export interface SettingChangesResponse {
+  saves: SettingSave[];
+  has_more: boolean;
+  /** Per setting; only on the first page */
+  last_writes: Record<string, SettingLastWrite>;
+}
+
+export type GoalId = 'self' | 'sell' | 'care';
+
+export interface GoalState {
+  goal: GoalId | null;
+  save_for_peak: boolean;
+  /** Day of the suggestion period, from 1 */
+  day: number | null;
+  suggestion_days: number;
+  goals: GoalId[];
+  /** False: plans for this inverter type are suggestions only */
+  can_send: boolean;
+  /** Settings to read before asking for a plan */
+  setting_keys: string[];
+}
+
+export interface GoalFacts {
+  self_sufficiency: number;
+  bought_kwh: number;
+  unused_kwh: number;
+}
+
+/** Highest average import over 30 minutes (MDI) of one bill. */
+export interface BillDemand {
+  /** First day of the bill */
+  cycle_start: string;
+  /** The value that counts: from the bill if corrected, else measured */
+  kw: number | null;
+  measured_kw: number | null;
+  measured_at: string | null;
+  /** Oldest reading that was looked at */
+  measured_from: string | null;
+  corrected: boolean;
+}
+
+export interface GoalPlan {
+  goal: GoalId;
+  goal_name: string;
+  save_for_peak: boolean;
+  planned_at: string;
+  level: 'good' | 'warn' | 'bad';
+  headline: string;
+  battery_soc: number;
+  now_lasts: string;
+  weakest_at: string | null;
+  timeline: { kind: string; start: string; end: string; title: string; text: string }[];
+  facts: GoalFacts & { without: GoalFacts };
+  demand: BillDemand & {
+    today_kw: number;
+    ceiling_kw: number;
+    /** If the charging times ran at full speed; null when that makes no difference */
+    full_speed_kw: number | null;
+    limit_kw: number | null;
+    text: string;
+    earlier: BillDemand[];
+  };
+  /** Usual home use for each hour of today */
+  usual: { weekday: string; by_weekday: boolean; load_kw: number[] };
+  why: string[];
+  notes: string[];
+  changes: { group: string; text: string; by: 'goal' | 'site'; settings: Record<string, any> }[];
+  /** Groups the goal leaves alone, because a person or the inverter set them */
+  fixed: { group: string; keys: string[]; by: 'user' | 'device' }[];
+  reason: string;
+}
+
 // ============== Schema Types ==============
 
 export interface SettingsSchemaField {
@@ -139,12 +243,21 @@ class DeviceCommandsService {
     pollIntervalMs: number = 1000
   ): Promise<CommandStatusResponse> {
     const startTime = Date.now();
+    let failedChecks = 0;
 
     while (Date.now() - startTime < timeoutMs) {
-      const status = await this.getCommandStatus(deviceId, commandId);
+      try {
+        const status = await this.getCommandStatus(deviceId, commandId);
+        failedChecks = 0;
 
-      if (['completed', 'failed', 'timeout'].includes(status.status)) {
-        return status;
+        if (['completed', 'failed', 'timeout'].includes(status.status)) {
+          return status;
+        }
+      } catch (e) {
+        // The command keeps running on the server, so one failed check says
+        // nothing about it.  Give up only when checks fail three times in a row.
+        failedChecks += 1;
+        if (failedChecks >= 3) throw e;
       }
 
       // Wait before polling again
@@ -152,6 +265,63 @@ class DeviceCommandsService {
     }
 
     throw new Error('Command timed out');
+  }
+
+  /**
+   * Who or which goal changed which setting, newest first
+   */
+  async getSettingChanges(deviceId: string, offset = 0, limit = 20): Promise<SettingChangesResponse> {
+    const response = await apiClient.get<SettingChangesResponse>(
+      `/devices/${deviceId}/setting-changes`,
+      { params: { limit, offset } }
+    );
+    return response.data;
+  }
+
+  async getGoal(deviceId: string): Promise<GoalState> {
+    return (await apiClient.get<GoalState>(`/devices/${deviceId}/goal`)).data;
+  }
+
+  /** Plan the rest of today for a goal; sends nothing to the inverter */
+  async previewGoal(
+    deviceId: string,
+    goal: GoalId,
+    saveForPeak: boolean,
+    settings: Record<string, any>
+  ): Promise<GoalPlan> {
+    const response = await apiClient.post<GoalPlan>(`/devices/${deviceId}/goal/preview`, {
+      goal,
+      save_for_peak: saveForPeak,
+      settings,
+    });
+    return response.data;
+  }
+
+  /** Choose the goal of a plan and send these of its changes */
+  async approveGoal(
+    deviceId: string,
+    plan: GoalPlan,
+    changes: Record<string, any>,
+    previous: Record<string, any>
+  ): Promise<UpdateSettingsResponse> {
+    const response = await apiClient.post<UpdateSettingsResponse>(`/devices/${deviceId}/goal/approve`, {
+      goal: plan.goal,
+      save_for_peak: plan.save_for_peak,
+      changes,
+      previous,
+      reason: plan.reason,
+    });
+    return response.data;
+  }
+
+  /** Correct the highest demand from a bill; null returns to the measured value */
+  async correctHighestDemand(deviceId: string, cycleStart: string, kw: number | null): Promise<void> {
+    await apiClient.put(`/devices/${deviceId}/highest-demand`, { cycle_start: cycleStart, kw });
+  }
+
+  /** Let the goal decide about these settings again */
+  async releaseToGoal(deviceId: string, group: string): Promise<void> {
+    await apiClient.post(`/devices/${deviceId}/goal/release`, { group });
   }
 
   /**

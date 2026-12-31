@@ -8,7 +8,7 @@
 import { createElement } from "react";
 import { ChevronRight, Sliders as SlidersIcon, Cpu } from "lucide-react";
 import type { DeviceProfile } from "../profiles/types";
-import { TaskCard, ReadOnlyBanner, type Accent } from "../primitives";
+import { TaskCard, ReadOnlyBanner, type Accent, type UnreadState } from "../primitives";
 import { StrategyRadioGroup, DynamicSliderCard, FieldsHomeCard, ScheduleWindowsCard } from "../cards";
 import { checkSection, hasBlockingWarnings } from "../validation";
 
@@ -26,12 +26,19 @@ export interface HomeScreenProps {
   onOpenHub: () => void;
   deviceName: string;
   serial: string;
-  syncedLabel: string;
+  /** Time of the last successful read, or null when nothing was read yet. */
+  syncedLabel: string | null;
   isOffline: boolean;
   headerRight?: React.ReactNode;
   readOnly?: boolean;
   readOnlyReason?: string;
   anyHubDirty: boolean;
+  /** Settings the server reports as read-only for now. */
+  lockedKeys: Set<string>;
+  /** Set for sections whose values have not all been read yet. */
+  unreadState: (keys: string[]) => UnreadState | undefined;
+  /** The goal and its plan, shown first. */
+  goalPanel?: React.ReactNode;
 }
 
 /** Extract a section's field values from the flat draft dict. */
@@ -61,8 +68,15 @@ export function HomeScreen({
   readOnly,
   readOnlyReason,
   anyHubDirty,
+  unreadState,
+  lockedKeys,
+  goalPanel,
 }: HomeScreenProps) {
-  const strategyPreview = profile.strategyPreview[draft[strategyKey]] || "";
+  const strategyId = profile.strategyIdFromValue
+    ? profile.strategyIdFromValue(draft[strategyKey])
+    : String(draft[strategyKey]);
+  const strategyLocked = lockedKeys.has(strategyKey);
+  const strategyPreview = profile.strategyPreview[strategyId] || "";
 
   return (
     <div className="min-h-screen pb-16">
@@ -89,17 +103,23 @@ export function HomeScreen({
 
           <div
             className={`hidden sm:flex items-center gap-1.5 text-[12.5px] px-3 py-1 rounded-full shrink-0 ${
-              isOffline
+              isOffline || !syncedLabel
                 ? "bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-400 border border-amber-200 dark:border-amber-900"
                 : "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-900"
             }`}
           >
             <span
               className={`w-1.5 h-1.5 rounded-full ${
-                isOffline ? "bg-amber-500" : "bg-emerald-500"
+                isOffline || !syncedLabel ? "bg-amber-500" : "bg-emerald-500"
               }`}
             />
-            {isOffline ? "Offline — cached" : `Synced ${syncedLabel}`}
+            {syncedLabel
+              ? isOffline
+                ? `Offline, last read ${syncedLabel}`
+                : `Read at ${syncedLabel}`
+              : isOffline
+                ? "Not reachable"
+                : "Reading…"}
           </div>
 
           {headerRight}
@@ -112,11 +132,8 @@ export function HomeScreen({
             reason={readOnlyReason || "Your role doesn't allow editing settings."}
           />
         )}
-        {profile.sourceNote && (
-          <p className="text-[12px] text-zinc-400 dark:text-zinc-500 -mb-1">
-            {profile.sourceNote}
-          </p>
-        )}
+
+        {goalPanel}
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
           {profile.homeCardIds.map((id) => {
@@ -145,18 +162,24 @@ export function HomeScreen({
                   pending={pending.strategy ?? null}
                   onApply={() => applyCard("strategy")}
                   onReset={() => resetCard("strategy")}
-                  readOnly={readOnly}
+                  readOnly={readOnly || strategyLocked}
                   preview={strategyPreview}
+                  unread={unreadState([strategyKey])}
                 >
                   <StrategyRadioGroup
                     options={profile.strategies}
-                    /* Coerce to string — backend returns enum registers
-                       as numeric (e.g. hybrid_work_mode: 1), profile
-                       strategy ids are strings ("0", "1", ...).  */
-                    value={String(draft[strategyKey] ?? profile.defaults.strategy)}
-                    onChange={(v) => patch({ [strategyKey]: v })}
-                    disabled={readOnly}
+                    value={strategyId}
+                    /* Registers use numbers, Voltronic uses names. */
+                    onChange={(v) =>
+                      patch({ [strategyKey]: typeof saved[strategyKey] === "number" ? Number(v) : v })
+                    }
+                    disabled={readOnly || strategyLocked}
                   />
+                  {strategyLocked && (
+                    <p className="mt-2 text-[13px] text-zinc-500 dark:text-zinc-400">
+                      Read-only for now. Change it on the inverter's own screen.
+                    </p>
+                  )}
                 </TaskCard>,
               );
             }
@@ -185,6 +208,7 @@ export function HomeScreen({
               },
               onReset: () => resetCard(id),
               readOnly,
+              unread: unreadState(fieldKeys),
             };
 
             if (section.kind === "slider") {
@@ -211,6 +235,7 @@ export function HomeScreen({
                 section={section}
                 values={values}
                 patch={(k, v) => patch({ [k]: v })}
+                lockedKeys={lockedKeys}
                 requestConfirm={requestConfirm}
               />,
             );

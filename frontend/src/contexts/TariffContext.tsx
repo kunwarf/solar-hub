@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, ReactNode, useMemo } from 'react';
+import React, { createContext, useContext, useState, useEffect, ReactNode, useCallback, useMemo } from 'react';
 import { 
   TariffConfig, 
   BillBreakdown, 
@@ -49,9 +49,10 @@ export const TariffProvider = ({ children }: { children: ReactNode }) => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
   }, [config]);
 
-  const updateConfig = (updates: Partial<TariffConfig>) => {
+  // Stable: a page that loads its values with it must not load again on every change.
+  const updateConfig = useCallback((updates: Partial<TariffConfig>) => {
     setConfig(prev => ({ ...prev, ...updates }));
-  };
+  }, []);
 
   const resetConfig = () => {
     const defaultConfig = getDefaultTariffConfig();

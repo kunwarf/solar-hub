@@ -8,8 +8,11 @@ from datetime import date, timedelta
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from sqlalchemy import func, select
 
 logger = logging.getLogger(__name__)
+
+BILLING_LOCK = 0x42494C4C      # any number that no other advisory lock uses
 
 
 def register_billing_jobs(scheduler: AsyncIOScheduler) -> None:
@@ -41,7 +44,7 @@ async def daily_billing_job() -> None:
     Compute daily billing snapshots for all sites.
 
     Runs daily at 00:30 Asia/Karachi.
-    Processes yesterday's data for all active sites.
+    Bills every site up to yesterday, including days that were missed.
     """
     logger.info("Starting daily billing job")
 
@@ -66,10 +69,15 @@ async def daily_billing_job() -> None:
         )
         from ...application.services.billing_config_resolver import BillingConfigResolver
 
-        uow = await get_unit_of_work()
-        async with uow:
+        async with get_unit_of_work() as uow:
+            # Every web worker runs this scheduler. The lock ends with the transaction.
+            if not await uow._session.scalar(select(func.pg_try_advisory_xact_lock(BILLING_LOCK))):
+                logger.info("Daily billing already runs in another process")
+                return
+
             nm_repo = SQLAlchemyNetMeteringRepository(uow._session)
             site_repo = SQLAlchemySiteRepository(uow._session)
+            telemetry_repo = SQLAlchemyTelemetryRepository(uow._session)
             resolver = BillingConfigResolver(
                 nm_repo=nm_repo,
                 site_repo=site_repo,
@@ -78,15 +86,16 @@ async def daily_billing_job() -> None:
             )
             service = BillingSchedulerService(
                 net_metering_repo=nm_repo,
-                telemetry_repo=SQLAlchemyTelemetryRepository(uow._session),
+                telemetry_repo=telemetry_repo,
                 site_repo=site_repo,
                 calculator=NetMeteringCalculator(),
                 config_resolver=resolver,
             )
 
-            # Process yesterday's billing
-            yesterday = date.today() - timedelta(days=1)
-            result = await service.run_daily_billing_job(target_date=yesterday)
+            try:
+                result = await service.run_daily_billing_job()
+            finally:
+                await telemetry_repo.close()
 
             await uow.commit()
 
@@ -125,16 +134,14 @@ async def cycle_settlement_check_job() -> None:
             SQLAlchemySiteRepository,
         )
 
-        uow = await get_unit_of_work()
-        async with uow:
+        async with get_unit_of_work() as uow:
             nm_repo = SQLAlchemyNetMeteringRepository(uow._session)
             site_repo = SQLAlchemySiteRepository(uow._session)
 
-            # Get all active sites
-            sites = await site_repo.list_active_sites(limit=1000)
+            sites = await site_repo.list_in_service()
 
-            today = date.today()
-            current_month = today.month
+            # The daily job settles a cycle the night after the first day of the next one.
+            overdue = date.today() - timedelta(days=2)
             settlements_processed = 0
 
             # Check if this is a cycle-end month (Jan, Apr, Jul, Oct - month after cycle ends)
@@ -154,9 +161,8 @@ async def cycle_settlement_check_job() -> None:
                 )
 
                 for cycle in cycles:
-                    # If cycle end date is in the past and not finalized
-                    if cycle.cycle_end_date < today:
-                        logger.info(
+                    if cycle.cycle_end_date < overdue:
+                        logger.warning(
                             "Found unfinalzed cycle %s for site %s (ended %s)",
                             cycle.id, site.id, cycle.cycle_end_date
                         )
@@ -219,8 +225,7 @@ async def backfill_billing_job(
         )
         from ...application.services.billing_config_resolver import BillingConfigResolver
 
-        uow = await get_unit_of_work()
-        async with uow:
+        async with get_unit_of_work() as uow:
             nm_repo = SQLAlchemyNetMeteringRepository(uow._session)
             site_repo = SQLAlchemySiteRepository(uow._session)
             resolver = BillingConfigResolver(

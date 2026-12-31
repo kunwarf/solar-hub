@@ -7,9 +7,11 @@
  * field warnings render above the field list as summary lines.
  */
 import type { DeviceProfile } from "../profiles/types";
-import { Alert, Button, ScreenHeader } from "../primitives";
+import { Alert, Button, ScreenHeader, UnreadNotice, type UnreadState } from "../primitives";
 import { SchemaField } from "../fields";
 import { checkSection } from "../validation";
+import { ownerOf, sectionFields } from "../settingValue";
+import type { SettingLastWrite } from "@/api/services/device-commands.service";
 
 function countLabel(section: any): string {
   if (section.kind === "schedule") {
@@ -31,6 +33,9 @@ export function GroupDetailScreen({
   requestConfirm,
   onBack,
   readOnly,
+  unread,
+  lockedKeys,
+  lastWrites,
 }: {
   profile: DeviceProfile;
   sectionId: string;
@@ -44,6 +49,11 @@ export function GroupDetailScreen({
   requestConfirm: (label: string, apply: () => void) => void;
   onBack: () => void;
   readOnly?: boolean;
+  /** Set until the section has been read from the inverter. */
+  unread?: UnreadState;
+  lockedKeys: Set<string>;
+  /** Missing until the change history was read. */
+  lastWrites?: Record<string, SettingLastWrite>;
 }) {
   const section = profile.sections[sectionId];
   if (!section) return null;
@@ -78,7 +88,11 @@ export function GroupDetailScreen({
           </div>
         )}
 
-        {section.kind === "schedule" ? (
+        {unread ? (
+          <div className="rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 px-5 py-3">
+            <UnreadNotice {...unread} />
+          </div>
+        ) : section.kind === "schedule" ? (
           <div className="rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 px-5">
             <SchemaField
               field={section.toggleField}
@@ -90,7 +104,7 @@ export function GroupDetailScreen({
           </div>
         ) : (
           <div className="rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 px-5">
-            {section.fields.filter(isVisible).map((f) => (
+            {sectionFields(section).filter(isVisible).map((f) => (
               <SchemaField
                 key={f.key}
                 field={f}
@@ -98,6 +112,12 @@ export function GroupDetailScreen({
                 onChange={(v) => patch({ [f.key]: v })}
                 requestConfirm={requestConfirm}
                 disabled={readOnly}
+                locked={lockedKeys.has(f.key)}
+                owner={
+                  lastWrites && saved[f.key] !== undefined && !lockedKeys.has(f.key)
+                    ? ownerOf(f, saved[f.key], lastWrites[f.key])
+                    : undefined
+                }
               />
             ))}
           </div>

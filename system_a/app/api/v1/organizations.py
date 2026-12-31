@@ -2,6 +2,7 @@
 Organization management API endpoints.
 """
 import re
+from dataclasses import replace
 from typing import Optional
 from uuid import UUID
 
@@ -95,12 +96,7 @@ async def create_organization(
     # Create settings
     settings = OrganizationSettings()
     if request.settings:
-        settings.max_sites = request.settings.max_sites
-        settings.max_users = request.settings.max_users
-        settings.alert_email_enabled = request.settings.alert_email_enabled
-        settings.alert_sms_enabled = request.settings.alert_sms_enabled
-        settings.report_frequency = request.settings.report_frequency
-        settings.default_dashboard = request.settings.default_dashboard
+        settings = replace(settings, **request.settings.model_dump())
 
     # Create organization
     org = Organization(
@@ -111,15 +107,15 @@ async def create_organization(
         settings=settings,
     )
 
-    # Add owner as admin member
+    # Add owner as active member (no invitation to accept)
     owner_member = OrganizationMember(
         user_id=current_user.id,
         organization_id=org.id,
         role=UserRole.OWNER,
         status=MembershipStatus.ACTIVE,
         invited_by=current_user.id,
+        accepted_at=org.created_at,
     )
-    owner_member.accept()
     org.members.append(owner_member)
 
     saved_org = await uow.organizations.add(org)
@@ -238,7 +234,7 @@ async def get_organization(
             invited_by=m.invited_by,
             invited_at=m.invited_at,
             accepted_at=m.accepted_at,
-            email=user.email if user else None,
+            email=str(user.email) if user else None,
             first_name=user.first_name if user else None,
             last_name=user.last_name if user else None,
         ))
@@ -294,19 +290,10 @@ async def update_organization(
         )
 
     # Update fields
-    if request.name is not None:
-        org.name = request.name
-    if request.description is not None:
-        org.description = request.description
+    org.update_details(name=request.name, description=request.description)
     if request.settings is not None:
-        org.settings.max_sites = request.settings.max_sites
-        org.settings.max_users = request.settings.max_users
-        org.settings.alert_email_enabled = request.settings.alert_email_enabled
-        org.settings.alert_sms_enabled = request.settings.alert_sms_enabled
-        org.settings.report_frequency = request.settings.report_frequency
-        org.settings.default_dashboard = request.settings.default_dashboard
+        org.update_settings(replace(org.settings, **request.settings.model_dump()))
 
-    org.mark_updated()
     updated_org = await uow.organizations.update(org)
     await uow.commit()
 
@@ -413,7 +400,7 @@ async def list_organization_members(
             invited_by=m.invited_by,
             invited_at=m.invited_at,
             accepted_at=m.accepted_at,
-            email=user.email if user else None,
+            email=str(user.email) if user else None,
             first_name=user.first_name if user else None,
             last_name=user.last_name if user else None,
         ))
@@ -503,7 +490,7 @@ async def invite_member(
         invited_by=new_member.invited_by,
         invited_at=new_member.invited_at,
         accepted_at=new_member.accepted_at,
-        email=user.email,
+        email=str(user.email),
         first_name=user.first_name,
         last_name=user.last_name,
     )
@@ -627,7 +614,7 @@ async def update_member_role(
         invited_by=member.invited_by,
         invited_at=member.invited_at,
         accepted_at=member.accepted_at,
-        email=user.email if user else None,
+        email=str(user.email) if user else None,
         first_name=user.first_name if user else None,
         last_name=user.last_name if user else None,
     )

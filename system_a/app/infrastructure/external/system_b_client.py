@@ -366,6 +366,75 @@ class SystemBClient:
             logger.error("System B connection error: %s", e)
             raise SystemBClientError(f"Connection error: {str(e)}")
 
+    async def get_import_demand(
+        self,
+        site_id: UUID,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> Dict[str, Any]:
+        """
+        Get the highest 30-minute import of a site:
+        {demand_kw, ended_at, measured_from}, all None without readings.
+
+        Raises:
+            SystemBClientError: On API errors
+        """
+        try:
+            client = await self._get_client()
+            response = await client.get(
+                f"/api/v1/telemetry/import-demand/{site_id}",
+                params={"start_time": start_time.isoformat(), "end_time": end_time.isoformat()},
+            )
+            response.raise_for_status()
+            data = response.json()
+            return {
+                "demand_kw": data["demand_kw"],
+                **{k: datetime.fromisoformat(data[k]) if data[k] else None for k in ("ended_at", "measured_from")},
+            }
+        except httpx.HTTPStatusError as e:
+            raise SystemBClientError(
+                f"Failed to get import demand: {e.response.text}",
+                status_code=e.response.status_code,
+            )
+        except httpx.RequestError as e:
+            raise SystemBClientError(f"Connection error: {str(e)}")
+
+    async def get_hourly_averages(
+        self,
+        device_id: UUID,
+        metric_names: List[str],
+        start_time: datetime,
+        end_time: datetime,
+    ) -> Dict[str, Dict[datetime, float]]:
+        """
+        Get hourly averages of several metrics: {metric: {hour: value}}.
+
+        Raises:
+            SystemBClientError: On API errors
+        """
+        try:
+            client = await self._get_client()
+            response = await client.get(
+                f"/api/v1/telemetry/hourly/{device_id}",
+                params={
+                    "metric": metric_names,
+                    "start_time": start_time.isoformat(),
+                    "end_time": end_time.isoformat(),
+                },
+            )
+            response.raise_for_status()
+            return {
+                metric: {datetime.fromisoformat(hour): value for hour, value in rows}
+                for metric, rows in response.json().items()
+            }
+        except httpx.HTTPStatusError as e:
+            raise SystemBClientError(
+                f"Failed to get hourly averages: {e.response.text}",
+                status_code=e.response.status_code,
+            )
+        except httpx.RequestError as e:
+            raise SystemBClientError(f"Connection error: {str(e)}")
+
     async def get_site_daily_peaks(
         self,
         site_id: UUID,
@@ -654,6 +723,7 @@ class SystemBClient:
         site_id: UUID,
         start_time: datetime,
         end_time: datetime,
+        whole_hours: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         Get hourly energy aggregates from System B for billing calculations.
@@ -666,6 +736,8 @@ class SystemBClient:
             site_id: Site UUID
             start_time: Start of time range (inclusive)
             end_time: End of time range (inclusive)
+            whole_hours: One value per hour for any range. Otherwise System B
+                picks the step, from 5 minutes to a day.
 
         Returns:
             List of dicts with hourly energy data, each containing:
@@ -682,14 +754,12 @@ class SystemBClient:
             client = await self._get_client()
             url = f"/api/v1/telemetry/energy-chart/{site_id}"
 
-            # For billing, we need hourly buckets for the exact time range
             # System B's energy-chart endpoint supports period="custom" with custom time ranges
-            # Use "auto" to let System B select the best aggregate table with DELTA calculations
             params = {
                 "period": "custom",
                 "start_time": start_time.isoformat(),
                 "end_time": end_time.isoformat(),
-                "bucket_interval": "auto",
+                "bucket_interval": "hourly" if whole_hours else "auto",
             }
 
             logger.info(
@@ -877,6 +947,34 @@ class SystemBClient:
             )
         except httpx.RequestError as e:
             logger.error("System B connection error: %s", e)
+            raise SystemBClientError(f"Connection error: {str(e)}")
+
+    async def get_setting_changes(
+        self,
+        device_id: UUID,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> Dict[str, Any]:
+        """
+        Get the settings saves of a device and the last write of every setting.
+
+        Raises:
+            SystemBClientError: On API errors
+        """
+        try:
+            client = await self._get_client()
+            response = await client.get(
+                f"/api/v1/commands/device/{device_id}/setting-changes",
+                params={"limit": limit, "offset": offset},
+            )
+            response.raise_for_status()
+            return response.json()
+        except httpx.HTTPStatusError as e:
+            raise SystemBClientError(
+                f"Failed to get setting changes: {e.response.text}",
+                status_code=e.response.status_code,
+            )
+        except httpx.RequestError as e:
             raise SystemBClientError(f"Connection error: {str(e)}")
 
     # =========================================================================

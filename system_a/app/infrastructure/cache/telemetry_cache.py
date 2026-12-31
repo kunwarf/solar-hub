@@ -26,6 +26,10 @@ class TelemetryCacheReader:
     KEY_TELEMETRY = "device:{serial}:telemetry"
     KEY_STATUS = "device:{serial}:status"
     KEY_LAST_SEEN = "device:{serial}:last_seen"
+    KEY_WATCHED = "device:{serial}:watched"  # Read by System B
+
+    # Longer than the refresh interval of the live pages (5-30 seconds)
+    WATCHED_SECONDS = 40
 
     # Cache is considered stale after this many seconds
     STALE_THRESHOLD_SECONDS = 300  # 5 minutes
@@ -59,6 +63,23 @@ class TelemetryCacheReader:
         except Exception as e:
             logger.error(f"Failed to read telemetry for {serial_number}: {e}")
             return None
+
+    async def mark_watched(self, serial_numbers: List[str]) -> None:
+        """
+        Tell System B that someone is looking at these devices.
+
+        It then reads them every 10 seconds instead of once a minute.
+        """
+        if not serial_numbers:
+            return
+        try:
+            client = await RedisManager.get_client()
+            pipeline = client.pipeline()
+            for serial in serial_numbers:
+                pipeline.setex(self.KEY_WATCHED.format(serial=serial), self.WATCHED_SECONDS, "1")
+            await pipeline.execute()
+        except Exception as e:
+            logger.warning(f"Failed to mark devices as watched: {e}")
 
     async def get_telemetry_batch(
         self,

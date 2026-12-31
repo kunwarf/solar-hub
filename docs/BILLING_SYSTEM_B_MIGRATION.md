@@ -306,3 +306,18 @@ For issues or questions:
 - [System B TimescaleDB Schema](../system_b/docs/timescale_schema.sql)
 - [Billing Scheduler Service](../system_a/app/application/services/billing_scheduler_service.py)
 - [System B Client](../system_a/app/infrastructure/external/system_b_client.py)
+
+## Nightly job (repaired 2026-12-31)
+
+`daily_billing` runs at 00:30 in Pakistan, in the web process or in `solarhub-scheduler.service`. It had never been able to run: it stopped at its first line, before any site was billed.
+
+- **Sites:** all except decommissioned ones. New sites keep the status `pending_setup`, so the status `active` is not required. A site without billing settings is skipped and named in the log.
+- **Days:** up to yesterday in the time zone of the site. It starts at the latest saved day, so missed nights are caught up (at most 62 days). The first run starts at the current billing month.
+- **Hours:** `bucket_interval=hourly` of the energy chart in System B returns one value per hour for any range. `auto` returned 5-minute or raw averages of the running counters for ranges up to 7 days, which made the first week of each bill wrong. Days and peak hours are now those of the site, not UTC.
+- **Failures:** a site whose readings cannot be fetched keeps its saved bill and is tried again the next night. Other sites are not affected.
+- **Closing a month:** the last day is calculated once more first, because the hourly summary was not complete the night it was billed.
+- **Several processes:** a database lock lets only one of them work.
+
+**Limits:** Voltronic inverters have no import and export counters, so their grid energy is 0 in the bill. Each hourly value misses the time between its last reading and the next one, about 1.7% at one reading a minute.
+
+**Going live:** System B first, then System A and the scheduler service. The first night fills in the current billing month. For earlier months use `scripts/backfill_billing_from_system_b.py`.

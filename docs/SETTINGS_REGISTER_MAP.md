@@ -174,3 +174,134 @@ There is no register for DRM, dry contact or terminal resistor; Deye exposes dry
 | Equalisation | `PBEQE/T/P/V/OT/A` |
 
 Grid export, meter, CT, smart load, TOU windows and Wi-Fi don't exist on these units, so those design fields are hidden for Voltronic (not just disabled).
+
+---
+
+## How settings are read and written (step 1, 2026-12-31)
+
+Applies to all three families. Code: `system_b/device_server/commands/command_executor.py` (`_query_settings`, `_update_settings`) and `devices/adapter_factory.py`. The limits, options and locks below live in `register_maps/*.json` and `command_definitions.py`; those files are the source of truth.
+
+- **Read:** only the requested settings, neighbouring registers grouped into one read.
+- **Write:** check every value, read the current values, write only what differs, read back. A read-back that fails is tried once more after a second. If one setting is refused, the ones already changed are put back.
+- **Bit fields** (Powdrive 146 and 172-178) change only their own bits.
+- **Result per setting:** `saved`, `rejected`, `not_confirmed`, `not_written` or `rolled_back`. If anything was not saved, the command is stored as `failed` with the reason and the per-setting result.
+
+### Shown but not writable for now
+| Family | Setting | Why |
+|---|---|---|
+| Powdrive | 129, 130, 141, 144 | Meaning on this model is not confirmed. Compare with the inverter's own screen first |
+| Powdrive | 182, 184 | Grid standard and grid type: installer safety settings |
+| Powdrive | 178, 179 as whole registers | Only their documented bit fields may be written |
+| Senergy | `modbus_address` | A change cuts the connection to the logger |
+| Voltronic | Solar feed to grid, charger priority "utility", factory reset | Reserved or undocumented in PI30MAX, or cannot be undone |
+
+Wi-Fi registers 0x3060-0x307F are never read or written.
+
+### Still to confirm on real hardware
+- Senergy windows 2 and 3 and the 0x2168 block, and rated power as the upper limit for power settings.
+- Senergy caps: max discharge current 200 A and battery 1000 Ah are lower than the reference unit's 210 A and 1120 Ah.
+- Powdrive 106 (equalisation time): 0.5 h per step.
+
+### Tests
+- `system_b/tests/unit/commands/`: engine against simulated inverters.
+- `frontend/e2e/inverter-settings.spec.ts`: browser tests through the whole stack; the setup is described at the top of the file.
+
+---
+
+## Command queue and logger identity (step 2, 2026-12-31)
+
+**Queue** (`workers/command_worker.py`, `storage/command_db_client.py`)
+- Different inverters are served side by side, at most 50 at once. One inverter gets one command at a time.
+- Only commands for connected inverters are fetched, one per inverter, so offline ones cannot block the rest. Saves (priority 4) go before reads (7).
+- A command is claimed in the database before it runs, so two server processes cannot both run it.
+- A command that hangs is given up after 5 minutes. One left behind by a stopped server ends as `timeout` after 10 minutes.
+- `reboot_datalogger` is left for the logger itself.
+- A command never falls back to "the only inverter connected".
+
+**Logger identity** (`connection_manager.py`, `main.py`, `esp32_datalogger/modbus_bridge.py`)
+- A Modbus logger may send its serial first: byte 0x07, 4-byte big-endian length, serial. Normal Modbus follows.
+- The logger does so only if the answer to self-registration contains `accepts_identity: true`.
+- The announced serial wins over the stored link, so a swapped inverter or logger is linked again by itself.
+- Loggers with older firmware are paired as before: the stored link, else the most recently registered logger. That guess can be wrong when two new loggers start within 10 minutes.
+- **Order when going live:** device server first, then the System B API, then the firmware. An older device server does not understand the 0x07 message.
+
+---
+
+## Lighter polling (step 3, 2026-12-31)
+
+| | Before | Someone is watching | Nobody is watching |
+|---|---|---|---|
+| Readings | every 10 s | every 10 s | once a minute |
+| Requests per reading, Powdrive | 29 | 14 | 14 |
+| Requests per reading, Senergy | 30 | 12 | 12 |
+
+Settings, nameplate and lifetime totals add 15 (Powdrive) or 18 (Senergy) requests every 5 minutes.
+
+- **Watching:** `/dashboard/power-flow` and `/devices/{id}/telemetry/realtime` set `device:{serial}:watched` in Redis for 40 s. A page in a hidden tab sends `background=true` and does not count. The device server checks the keys every 2 s and reads at once when a page opens. Home Assistant does not count as watching.
+- **Idle:** inverters only. Every inverter has its own fixed second, so each clock minute holds exactly one sample (battery energy is summed from 1-minute buckets). Batteries keep the 10 s rate: cell health needs at least 6 samples per bucket.
+- **Slow registers:** `slow_registers` in `protocols.yaml`. The last values are still reported with every reading. They are read again after any write. Never list daily counters there: a remembered value would be stored in the new day after midnight.
+- **Failures:** a failed reading is retried on the normal 10 s schedule with the existing back-off.
+- **If Redis cannot be read:** every inverter is polled every 10 s, as before.
+- **Switch off:** `DEVICE_POLLING_IDLE_INTERVAL=0`. Keep it at 60 or less: loggers reconnect after 120 s without a request.
+- **Order when going live:** System A before the device server. Otherwise no page counts as watching and live pages update once a minute.
+
+---
+
+## All settings, review, owner and history (step 4, 2026-12-31)
+
+- **All settings:** every writable setting is in a section, also the ones that have a card on the first page. A unit test compares the pages with the register maps. Left out on purpose: factory reset (Voltronic) and locked whole registers.
+- **Review:** a save first lists old → new. Only those values are sent. Risky settings still ask for the serial number as well.
+- **Record:** the stored `update_settings` commands are the record; there is no extra table. They must not be cleaned up. `command_params` holds `updated_by` and `source`; goals (step 5) store `source: "goal"`, `goal` and `reason`. `result.results` holds old value, new value and outcome per setting.
+- **Owner:** compares the last write with the value the inverter has now. If they differ, the setting was changed on the inverter. No record means "No change recorded".
+- **API:** System A `GET /devices/{id}/setting-changes` (anyone who may see the device; names, never emails), from System B `GET /commands/device/{id}/setting-changes`. Neither asks anything of the inverter.
+- **Voltronic:** a command that got no answer and did not arrive is sent once more.
+- **Order when going live:** System B API, then System A, then the web app. The device server can go at any time.
+
+## Goals with a plan to approve (step 5, 2026-12-31)
+
+The settings page starts with three goals: **Maximise self-sufficiency** (with the switch "Save spare battery for peak hours"), **Sell as much as allowed** and **Make the battery last**. Picking one shows the plan for the rest of the day. Nothing is sent until someone who may change settings (everyone except viewers) approves it.
+
+- **Planner:** `goal_planner.py` simulates the day in quarter hours. It has no database or network access. 24 cases of the approved prototype are kept as a test (`tests/unit/services/data/goal_plans.json`).
+- **Inputs:** battery level from the live reading (not older than 10 minutes), up to 14 days of hourly averages (`GET /telemetry/hourly/{device}` on System B, one request, from `telemetry_hourly_local` because raw readings are dropped after 7 days), expected outages, battery size, sanctioned load and net metering of the site. With fewer than 3 days of history a typical day is used, and the page says so.
+- **Several inverters on a site** each get an equal share of the sanctioned load and of the site's battery and solar size.
+- **From plan to settings:** `goal_settings.py`. Charging is never set faster than before the first goal. The export limit follows the sanctioned load.
+- **Approve** uses the normal save (`update_settings`), so review, read-back, history and owner work the same. Only changed values are sent.
+- **Settings that belong together are sent together or not at all.** If one of them is locked or could not be read, the whole part is held back.
+- **Set by hand or on the inverter:** the plan leaves that part alone until someone presses "Return to automatic".
+
+| | Senergy | Powdrive | Voltronic |
+|---|---|---|---|
+| Strategy | `hybrid_work_mode` | `limit_control_function`, `solar_sell` | output priority SBU |
+| Battery kept for an outage | `grid_tied_stop_discharge_soc` (**locked**) | `prog1..6_capacity_pct` | not possible by itself |
+| Grid charging times | windows 1–3, needs `time_based_control_enable` (**locked**) | `prog1..6`, `tou_*`, `grid_charge_battery_current_a` | not possible by itself |
+| Charging speed and stop | `max_charge_power`, `capacity_of_charger_end_soc_` | `battery_max_charge_current_a` | max charging current |
+| Export limit | `maximum_feed_in_grid_power` | `max_export_power_w` | none |
+
+**Locked for now:** Senergy 8522 (0x214A) and 8524 (0x214C) come from third-party projects, not from the V4.21 document. They have `"poll": false` in the register map: read only when somebody opens a plan or that section, never in regular polling.
+
+### Going live
+1. Run the System A migration `20261231_goal01` first. It only adds the table `inverter_goals`.
+2. Deploy System B before System A (new hourly endpoint). With an older System B the plan uses a typical day.
+3. `GOAL_SEND_FAMILIES` is empty by default: plans are shown but cannot be sent. Add `powdrive` or `senergy` only after the supervised test of that family on a real inverter. Do not add `voltronic` before step 7.
+
+### Tests
+`tests/unit/services` in System A, `GoalPanel.test.ts`, and `frontend/e2e/inverter-goals.spec.ts` (run on its own, with `GOAL_SEND_FAMILIES=powdrive,senergy`).
+
+## Weekday patterns and the highest demand (step 6, 2026-12-31)
+
+**Home use for each weekday.** Learned from up to 56 days of `telemetry_hourly_local`, which is kept for a year, so nothing is stored twice. From 14 days on, each weekday has its own pattern: the more of that weekday were seen, the more it counts against the average of all days. Solar uses the last 14 days, because it changes with the season.
+
+**Highest demand (MDI).** The highest average import over any 30 minutes in a row, for each bill.
+- System B measures it: `GET /telemetry/import-demand/{site}`, in steps of 5 minutes, with the import and export of all inverters of the site added first. Half hours with missing readings are left out.
+- System A stores one row per bill in `site_demands`, for good. The job `site_demand` runs every hour at minute 7, because raw readings are dropped after 7 days. Opening a plan also brings it up to date.
+- The bill starts on the billing day of the existing billing settings (15 if there are none).
+- A person can correct it from the bill (`PUT /devices/{id}/highest-demand`, not for viewers). The measured value is kept.
+- The plan keeps grid charging under the highest of: the demand already on this bill, a quarter of the sanctioned load (`MIN_BILLED` in `goal_planner.py`, still the same for every site), or what the home reaches without charging. Outage protection comes first.
+
+**Limits**
+- In the first bill after going live, only the last 7 days before it can be measured. The page says from which day.
+- Senergy: `grid_w` is phase R only (register 4864). On a three-phase unit the demand is too low until phases S and T are added.
+- If two inverters measure the same grid cable with their own CT clamps, their import is counted twice. Correct it from the bill.
+- Slowing down a charge while it runs, and not starting everything together after an outage, come with automatic planning (step 7).
+
+**Going live:** System A migration `20261231_demand01` (only adds a table), then System B, then System A.

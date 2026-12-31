@@ -617,11 +617,15 @@ async def get_all_devices_telemetry(
 )
 async def get_power_flow(
     site_id: Optional[UUID] = Query(None, description="Site ID (uses default if not provided)"),
+    background: bool = Query(False, description="The page is not visible: devices need no live readings"),
     current_user: User = Depends(get_current_user),
     uow: UnitOfWork = Depends(get_unit_of_work),
 ):
     """Get real-time power flow data aggregated for the site."""
     site_info = await get_site_with_devices(current_user, uow, site_id)
+
+    if not background:
+        await telemetry_cache.mark_watched(site_info.device_serials)
 
     telemetry_batch = await get_all_devices_telemetry(site_info.device_serials)
     logger.info(

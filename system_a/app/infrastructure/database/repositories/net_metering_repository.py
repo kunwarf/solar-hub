@@ -43,6 +43,10 @@ class SQLAlchemyNetMeteringRepository:
     def __init__(self, session: AsyncSession):
         self._session = session
 
+    def savepoint(self):
+        """What fails inside is undone without losing the work before it."""
+        return self._session.begin_nested()
+
     # =========================================================================
     # Billing Config Methods
     # =========================================================================

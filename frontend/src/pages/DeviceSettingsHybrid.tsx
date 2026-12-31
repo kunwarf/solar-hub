@@ -54,12 +54,14 @@ const DeviceSettingsPageHybrid = () => {
   // Track edits made in the config form so Save uses the modified values
   const [pendingUISettings, setPendingUISettings] = useState<Record<string, any> | null>(null);
 
-  // Voltronic devices don't support query_settings via Modbus — skip the hook
-  // entirely so it doesn't fire a command that stays pending and triggers the
-  // "device offline" banner.
+  // The v2 screen reads its own settings, section by section.  Running this
+  // hook as well would read every register a second time on each page open.
   const deviceMfr = (device?.manufacturer ?? "").toLowerCase();
   const deviceProto = (device?.protocol ?? "").toLowerCase();
   const isVoltronicDevice = deviceProto.startsWith("voltronic") || deviceMfr.includes("voltronic");
+  const usesV2 =
+    isVoltronicDevice ||
+    ["senergy", "powdrive", "deye"].some((f) => deviceProto === f || deviceMfr.includes(f));
 
   const {
     settings,
@@ -76,7 +78,7 @@ const DeviceSettingsPageHybrid = () => {
   } = useDeviceSettings({
     deviceId: deviceId!,
     deviceType: device?.device_type || 'unknown',
-    enabled: !!device && !isVoltronicDevice,
+    enabled: !!device && !usesV2,
     pollInterval: 0, // Disable polling - only query on manual refresh
   });
 
@@ -131,7 +133,7 @@ const DeviceSettingsPageHybrid = () => {
   };
 
   // Loading state
-  if (deviceLoading || settingsLoading) {
+  if (deviceLoading || (settingsLoading && !usesV2)) {
     return (
       <AppLayout>
         <AppHeader title="Loading..." subtitle="Fetching device configuration" />
@@ -166,15 +168,6 @@ const DeviceSettingsPageHybrid = () => {
   // components, differing only in the profile file.
   const proto = (device.protocol ?? "").toLowerCase();
   const mfr = (device.manufacturer ?? "").toLowerCase();
-  const usesV2 =
-    mfr.includes("senergy") ||
-    proto === "senergy" ||
-    mfr.includes("powdrive") ||
-    mfr.includes("deye") ||
-    proto === "powdrive" ||
-    proto === "deye" ||
-    proto.startsWith("voltronic") ||
-    mfr.includes("voltronic");
   if (usesV2) {
     // Resolve to a canonical profile id.  Older devices sometimes have
     // protocol="mqtt" or an empty string in the DB while their

@@ -236,6 +236,8 @@ class ProtocolLoader:
         """Parse polling configuration."""
         return PollingConfig(
             default_interval=data.get("default_interval", 10),
+            slow_registers=data.get("slow_registers", []),
+            slow_interval=data.get("slow_interval", 300.0),
             min_interval=data.get("min_interval", 5),
             max_interval=data.get("max_interval", 300),
             timeout=data.get("timeout", 5.0),
