@@ -86,7 +86,7 @@ const TariffSettings = () => {
         // Pre-populate local tariff config from site configuration
         const cfg = loadedSite.configuration;
         if (cfg.disco_provider) {
-          updateConfig({ disco: cfg.disco_provider as DiscoCode });
+          updateConfig({ disco: cfg.disco_provider.toUpperCase() as DiscoCode });
         }
         if (cfg.tariff_category) {
           updateConfig({ consumerCategory: cfg.tariff_category as ConsumerCategory });
@@ -105,7 +105,7 @@ const TariffSettings = () => {
       // Save disco_provider + tariff_category to backend if we have a site
       if (site) {
         const existingCfg = site.configuration;
-        await sitesService.updateSite(site.id, {
+        const result = await sitesService.updateSite(site.id, {
           configuration: {
             system_capacity_kw: existingCfg.system_capacity_kw,
             panel_count: existingCfg.panel_count,
@@ -118,6 +118,7 @@ const TariffSettings = () => {
             tariff_category: config.consumerCategory,
           } as any,
         });
+        if (!result.success) throw new Error(result.error);
       }
       toast({
         title: 'Tariff Settings Saved',

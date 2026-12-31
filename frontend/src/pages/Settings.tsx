@@ -211,6 +211,8 @@ const SettingsPage = () => {
         saves.push(sitesService.updateSite(currentSite.id, {
           name: homeConfig.name,
           description: homeConfig.description,
+        }).then((result) => {
+          if (!result.success) throw new Error(result.error);
         }));
       }
 
