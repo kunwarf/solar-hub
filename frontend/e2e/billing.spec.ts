@@ -64,3 +64,61 @@ test('Tariff settings are saved, and a refused save is not called saved', async 
   await expect(page.getByText('Save Failed', { exact: true })).toBeVisible();
   await page.screenshot({ path: info.outputPath('refused.png') });
 });
+
+test('The sanctioned load reaches the server and an edit is not undone', async ({ page, request }, info) => {
+  const headers = await login(page, request);
+  const read = async () => (await (await request.get(`${API}/sites`, { headers })).json())
+    .items.find((s: { id: string }) => s.id === SITE).configuration;
+  const before = await read();
+  let lists = 0;
+  page.on('request', (r) => { if (/\/sites(\?|$)/.test(r.url()) && r.method() === 'GET') lists++; });
+  await page.goto('/settings/tariff');
+  await page.getByText(/Skip for now/).click({ timeout: 5_000 }).catch(() => {});
+  const load = page.getByLabel('Sanctioned Load (kW)');
+  await expect(load).toHaveValue(String(before.sanctioned_load_kw));
+  const save = page.getByRole('button', { name: 'Save Settings' });
+  await load.fill('0');
+  await expect(save).toBeDisabled();
+  await load.fill('17.5');
+  const loaded = lists;
+  await page.waitForTimeout(1500);                     // long enough for the old reload loop
+  await expect(load).toHaveValue('17.5');
+  expect(lists).toBe(loaded);
+  await page.screenshot({ path: info.outputPath('load.png'), fullPage: true });
+  await save.click();
+  await expect(page.getByText('Tariff Settings Saved', { exact: true })).toBeVisible();
+  expect(await read()).toEqual({ ...before, sanctioned_load_kw: 17.5, tariff_category: 'residential',
+    disco_provider: before.disco_provider ?? 'lesco' });
+  await load.fill(String(before.sanctioned_load_kw));
+  await save.click();
+  await expect.poll(async () => (await read()).sanctioned_load_kw).toBe(before.sanctioned_load_kw);
+});
+
+test('A home without system details is asked for them once (phone)', async ({ page, request }, info) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await login(page, request);
+  await page.route(/\/sites(\?|$)/, async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    for (const s of body.items) s.configuration = null;
+    await route.fulfill({ response, json: body });
+  });
+  let sent: { configuration: Record<string, unknown> } | undefined;
+  await page.route(`**/sites/${SITE}`, async (route) => {
+    sent = route.request().postDataJSON();
+    await route.fulfill({ status: 500, json: {} });    // this home keeps its details
+  });
+  await page.goto('/settings/tariff');
+  await page.getByText(/Skip for now/).click({ timeout: 5_000 }).catch(() => {});
+  await expect(page.getByText('Your solar system')).toBeVisible();
+  await expect(page.getByLabel('Sanctioned Load (kW)')).toHaveValue('');   // never guessed
+  const save = page.getByRole('button', { name: 'Save Settings' });
+  await expect(save).toBeDisabled();
+  await page.getByLabel('Number of panels').fill('18');
+  await page.getByLabel('Watts per panel').fill('555');
+  await page.getByLabel('Inverter size (kW)').fill('8');
+  await page.screenshot({ path: info.outputPath('first.png'), fullPage: true });
+  await save.click();
+  await expect.poll(() => sent?.configuration.system_capacity_kw).toBe(9.99);
+  expect(sent!.configuration).not.toHaveProperty('sanctioned_load_kw');
+});

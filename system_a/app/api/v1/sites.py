@@ -105,7 +105,7 @@ def configuration_from_request(
     """Site configuration with the requested values.
 
     A stored configuration keeps what the request does not name. Some of it, such
-    as the sanctioned load, is not part of this API.
+    as the installer, is not part of this API.
     """
     values = request.model_dump(exclude_unset=current is not None)
     if 'grid_connection_type' in values:
@@ -142,6 +142,7 @@ def site_to_response(site: Site) -> SiteResponse:
             battery_count=config.battery_count or 0,
             grid_connection_type=config.grid_connection_type.value,
             net_metering_enabled=config.net_metering_enabled,
+            sanctioned_load_kw=config.sanctioned_load_kw,
             disco_provider=disco_code(config.disco_provider),
             tariff_category=config.tariff_category,
             reference_number=config.consumer_reference,

@@ -53,6 +53,16 @@ async def test_saving_keeps_what_was_not_sent():
 
 
 @pytest.mark.asyncio
+async def test_the_sanctioned_load_is_saved_and_shown():
+    site = _site(sanctioned_load_kw=Decimal(18))
+    response = await _update(site, configuration=SENT | {"sanctioned_load_kw": 12.5})
+    assert response.configuration.sanctioned_load_kw == 12.5
+    assert SiteConfiguration.from_dict(site.configuration.to_dict()).sanctioned_load_kw == Decimal("12.5")
+    with pytest.raises(ValueError):
+        SiteConfigurationSchema(**SENT | {"sanctioned_load_kw": 0})
+
+
+@pytest.mark.asyncio
 async def test_first_details_of_a_site():
     site = _site()
     site.configuration = None

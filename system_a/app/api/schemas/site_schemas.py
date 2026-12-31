@@ -34,6 +34,8 @@ class SiteConfigurationSchema(BaseModel):
     battery_count: int = Field(default=0, ge=0)
     grid_connection_type: str = Field(default="on_grid")
     net_metering_enabled: bool = Field(default=False)
+    sanctioned_load_kw: Optional[float] = Field(
+        None, gt=0, description="Sanctioned load on the bill. Goals never export more than this")
     disco_provider: Optional[str] = Field(None, description="DISCO provider (LESCO, FESCO, etc.)")
     tariff_category: Optional[str] = Field(None, description="Tariff category")
     reference_number: Optional[str] = Field(None, description="DISCO reference/account number")
