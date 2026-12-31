@@ -407,3 +407,22 @@ async def test_empty_update_is_a_no_op(senergy):
     senergy.start_counting()
     result = await senergy.update({})
     assert result["success"] and result["results"] == {} and senergy.sim.request_log == []
+
+
+async def test_a_lost_read_back_is_read_once_more(senergy, monkeypatch):
+    monkeypatch.setattr("device_server.commands.command_executor._CONFIRM_AGAIN_AFTER", 0)
+    state = {"written": False, "lost": 0}
+
+    def drop(fc, addr, qty):
+        if fc == 0x10:
+            state["written"] = True
+        elif state["written"] and not state["lost"]:
+            state["lost"] = 1
+            return True
+        return False
+
+    senergy.link.drop = drop
+    result = await senergy.update({"max_discharge_power": 6000})
+    assert state["lost"] == 1
+    assert result["success"], result["error"]
+    assert statuses(result) == {"max_discharge_power": "saved"}

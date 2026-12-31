@@ -207,6 +207,28 @@ async def get_device_commands(
 
 
 @router.get(
+    "/device/{device_id}/setting-changes",
+    summary="Get setting changes",
+    description="Settings saves of a device, newest first, and the last write of every setting.",
+)
+async def get_setting_changes(
+    device_id: UUID,
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict:
+    """Who changed which setting, from the stored commands."""
+    command_repo = CommandRepository(session)
+    saves = await command_repo.get_setting_saves(device_id, limit=limit + 1, offset=offset)
+    return {
+        "saves": saves[:limit],
+        "has_more": len(saves) > limit,
+        # Only needed with the first page
+        "last_writes": await command_repo.get_last_setting_saves(device_id) if offset == 0 else [],
+    }
+
+
+@router.get(
     "/site/{site_id}",
     response_model=CommandListResponse,
     summary="Get site commands",

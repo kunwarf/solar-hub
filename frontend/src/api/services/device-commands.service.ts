@@ -40,6 +40,45 @@ export interface CommandStatusResponse {
   updated_at?: string;
 }
 
+export interface SettingAuthor {
+  source: 'user' | 'goal';
+  /** The person, or the name of the goal */
+  name?: string | null;
+  is_me: boolean;
+  reason?: string | null;
+}
+
+export interface SettingChange {
+  key: string;
+  previous?: any;
+  requested?: any;
+  /** Read back from the inverter */
+  value?: any;
+  status: 'saved' | 'rejected' | 'not_confirmed' | 'not_written' | 'rolled_back';
+  error?: string | null;
+}
+
+export interface SettingSave {
+  id: string;
+  at: string;
+  author: SettingAuthor;
+  changes: SettingChange[];
+}
+
+export interface SettingLastWrite {
+  at: string;
+  author: SettingAuthor;
+  value: any;
+  confirmed: boolean;
+}
+
+export interface SettingChangesResponse {
+  saves: SettingSave[];
+  has_more: boolean;
+  /** Per setting; only on the first page */
+  last_writes: Record<string, SettingLastWrite>;
+}
+
 // ============== Schema Types ==============
 
 export interface SettingsSchemaField {
@@ -161,6 +200,17 @@ class DeviceCommandsService {
     }
 
     throw new Error('Command timed out');
+  }
+
+  /**
+   * Who or which goal changed which setting, newest first
+   */
+  async getSettingChanges(deviceId: string, offset = 0, limit = 20): Promise<SettingChangesResponse> {
+    const response = await apiClient.get<SettingChangesResponse>(
+      `/devices/${deviceId}/setting-changes`,
+      { params: { limit, offset } }
+    );
+    return response.data;
   }
 
   /**

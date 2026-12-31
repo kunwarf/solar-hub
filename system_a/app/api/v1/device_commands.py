@@ -9,7 +9,7 @@ import logging
 from typing import Any, Dict, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
 from ..dependencies import (
@@ -82,7 +82,74 @@ class CommandStatusResponse(BaseModel):
     updated_at: Optional[str] = None
 
 
+class SettingAuthor(BaseModel):
+    """Who or what changed a setting"""
+
+    source: str = Field("user", description="user or goal")
+    name: Optional[str] = Field(None, description="Person, or name of the goal")
+    is_me: bool = False
+    reason: Optional[str] = None
+
+
+class SettingChange(BaseModel):
+    """What one save did to one setting"""
+
+    key: str
+    previous: Any = None
+    requested: Any = None
+    value: Any = Field(None, description="Value read back from the inverter")
+    status: str  # saved, rejected, not_confirmed, not_written, rolled_back
+    error: Optional[str] = None
+
+
+class SettingSave(BaseModel):
+    """One save, with everything it changed"""
+
+    id: str
+    at: str
+    author: SettingAuthor
+    changes: list[SettingChange]
+
+
+class SettingLastWrite(BaseModel):
+    """The last time a setting was written from here"""
+
+    at: str
+    author: SettingAuthor
+    value: Any = None
+    confirmed: bool = True
+
+
+class SettingChangesResponse(BaseModel):
+    """Change history and the last write of every setting"""
+
+    saves: list[SettingSave]
+    has_more: bool = False
+    last_writes: Dict[str, SettingLastWrite] = Field(default_factory=dict)
+
+
 # ============== Helper Functions ==============
+
+
+def _changes_of(save: Dict[str, Any]) -> list[SettingChange]:
+    """What a stored update_settings command changed, or tried to change."""
+    results = (save.get("result") or {}).get("results")
+    if isinstance(results, dict) and results:
+        return [
+            SettingChange(key=key, **{k: r.get(k) for k in ("previous", "requested", "value", "status", "error")})
+            for key, r in results.items()
+            # Already had this value: nothing happened
+            if not (r.get("status") == "saved" and not r.get("changed"))
+        ]
+    # Never reached the inverter, or stored before results were kept per setting
+    done = save.get("status") == "completed"
+    return [
+        SettingChange(
+            key=key, requested=value, status="not_confirmed" if done else "not_written",
+            error=save.get("error_message"),
+        )
+        for key, value in ((save.get("params") or {}).get("settings") or {}).items()
+    ]
 
 
 async def check_device_access(
@@ -280,6 +347,7 @@ async def update_device_settings(
                 "apply_immediately": request.apply_immediately,
                 "updated_by": str(current_user.id),
                 "updated_by_email": str(current_user.email),
+                "source": "user",
             },
             device_serial=device.serial_number,  # Pass serial for direct lookup in System B
             priority=4,  # Lower runs first: saves go before reads (7)
@@ -476,6 +544,67 @@ async def get_command_status(
             status_code=e.status_code or status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to get command status: {str(e)}",
         )
+
+
+@router.get(
+    "/{device_id}/setting-changes",
+    response_model=SettingChangesResponse,
+    summary="Get the change history of the device settings",
+    description="Who or which goal changed which setting, with old and new value, newest first. "
+                "The first page also has the last write of every setting.",
+)
+async def get_setting_changes(
+    device_id: UUID,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    current_user: User = Depends(get_current_user),
+    uow: UnitOfWork = Depends(get_unit_of_work),
+    system_b_client: SystemBClient = Depends(get_system_b_client_instance),
+) -> SettingChangesResponse:
+    """Get who changed which setting."""
+    await check_device_access(device_id, current_user, uow)
+
+    try:
+        data = await system_b_client.get_setting_changes(device_id, limit=limit, offset=offset)
+    except SystemBClientError as e:
+        raise HTTPException(
+            status_code=e.status_code or status.HTTP_502_BAD_GATEWAY,
+            detail="Could not load the change history",
+        )
+
+    names: Dict[str, Optional[str]] = {str(current_user.id): current_user.full_name}
+
+    async def author(params: Optional[Dict[str, Any]]) -> SettingAuthor:
+        params = params or {}
+        if params.get("source") == "goal":
+            return SettingAuthor(source="goal", name=params.get("goal"), reason=params.get("reason"))
+        user_id = params.get("updated_by")
+        if user_id and user_id not in names:
+            try:
+                user = await uow.users.get_by_id(UUID(user_id))
+            except ValueError:
+                user = None
+            names[user_id] = user.full_name if user else None
+        return SettingAuthor(name=names.get(user_id), is_me=user_id == str(current_user.id))
+
+    saves = []
+    for save in data["saves"]:
+        changes = _changes_of(save)
+        if changes:
+            saves.append(SettingSave(
+                id=save["id"], at=save.get("completed_at") or save["created_at"],
+                author=await author(save.get("params")), changes=changes,
+            ))
+    return SettingChangesResponse(
+        saves=saves,
+        has_more=data["has_more"],
+        last_writes={
+            w["key"]: SettingLastWrite(
+                at=w["at"], value=w["value"], confirmed=w["confirmed"], author=await author(w["params"]),
+            )
+            for w in data["last_writes"]
+        },
+    )
 
 
 @router.get(

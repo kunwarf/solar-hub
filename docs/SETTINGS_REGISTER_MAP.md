@@ -182,7 +182,7 @@ Grid export, meter, CT, smart load, TOU windows and Wi-Fi don't exist on these u
 Applies to all three families. Code: `system_b/device_server/commands/command_executor.py` (`_query_settings`, `_update_settings`) and `devices/adapter_factory.py`. The limits, options and locks below live in `register_maps/*.json` and `command_definitions.py`; those files are the source of truth.
 
 - **Read:** only the requested settings, neighbouring registers grouped into one read.
-- **Write:** check every value, read the current values, write only what differs, read back. If one setting is refused, the ones already changed are put back.
+- **Write:** check every value, read the current values, write only what differs, read back. A read-back that fails is tried once more after a second. If one setting is refused, the ones already changed are put back.
 - **Bit fields** (Powdrive 146 and 172-178) change only their own bits.
 - **Result per setting:** `saved`, `rejected`, `not_confirmed`, `not_written` or `rolled_back`. If anything was not saved, the command is stored as `failed` with the reason and the per-setting result.
 
@@ -244,3 +244,15 @@ Settings, nameplate and lifetime totals add 15 (Powdrive) or 18 (Senergy) reques
 - **If Redis cannot be read:** every inverter is polled every 10 s, as before.
 - **Switch off:** `DEVICE_POLLING_IDLE_INTERVAL=0`. Keep it at 60 or less: loggers reconnect after 120 s without a request.
 - **Order when going live:** System A before the device server. Otherwise no page counts as watching and live pages update once a minute.
+
+---
+
+## All settings, review, owner and history (step 4, 2026-12-31)
+
+- **All settings:** every writable setting is in a section, also the ones that have a card on the first page. A unit test compares the pages with the register maps. Left out on purpose: factory reset (Voltronic) and locked whole registers.
+- **Review:** a save first lists old → new. Only those values are sent. Risky settings still ask for the serial number as well.
+- **Record:** the stored `update_settings` commands are the record; there is no extra table. They must not be cleaned up. `command_params` holds `updated_by` and `source`; goals (step 5) store `source: "goal"`, `goal` and `reason`. `result.results` holds old value, new value and outcome per setting.
+- **Owner:** compares the last write with the value the inverter has now. If they differ, the setting was changed on the inverter. No record means "No change recorded".
+- **API:** System A `GET /devices/{id}/setting-changes` (anyone who may see the device; names, never emails), from System B `GET /commands/device/{id}/setting-changes`. Neither asks anything of the inverter.
+- **Voltronic:** a command that got no answer and did not arrive is sent once more.
+- **Order when going live:** System B API, then System A, then the web app. The device server can go at any time.

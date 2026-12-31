@@ -879,6 +879,34 @@ class SystemBClient:
             logger.error("System B connection error: %s", e)
             raise SystemBClientError(f"Connection error: {str(e)}")
 
+    async def get_setting_changes(
+        self,
+        device_id: UUID,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> Dict[str, Any]:
+        """
+        Get the settings saves of a device and the last write of every setting.
+
+        Raises:
+            SystemBClientError: On API errors
+        """
+        try:
+            client = await self._get_client()
+            response = await client.get(
+                f"/api/v1/commands/device/{device_id}/setting-changes",
+                params={"limit": limit, "offset": offset},
+            )
+            response.raise_for_status()
+            return response.json()
+        except httpx.HTTPStatusError as e:
+            raise SystemBClientError(
+                f"Failed to get setting changes: {e.response.text}",
+                status_code=e.response.status_code,
+            )
+        except httpx.RequestError as e:
+            raise SystemBClientError(f"Connection error: {str(e)}")
+
     # =========================================================================
     # Device Management Methods
     # =========================================================================

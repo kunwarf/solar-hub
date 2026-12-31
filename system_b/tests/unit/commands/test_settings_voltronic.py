@@ -288,3 +288,19 @@ def test_no_setting_uses_the_battery_charge_control_command():
     # PBATCD<abc> switches charging/discharging on and off (3.30); it was
     # wrongly used for "battery type".
     assert all("PBATCD" not in d.get("cmd_template", "") for d in VOLTRONIC_COMMANDS.values())
+
+
+async def test_a_lost_command_is_sent_once_more(rig):
+    original, lost = rig.sim.handle_payload, []
+
+    def handle(payload):
+        if payload.startswith(b"PBFT") and not lost:
+            lost.append(payload)
+            return None                          # never reached the inverter
+        return original(payload)
+
+    rig.sim.handle_payload = handle
+    result = await rig.update({"set_float_voltage": 54.4})
+    assert lost and result["success"], result["error"]
+    assert statuses(result) == {"set_float_voltage": "saved"}
+    assert rig.sim.state["float_v"] == 54.4

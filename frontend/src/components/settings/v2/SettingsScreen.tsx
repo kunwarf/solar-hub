@@ -3,7 +3,8 @@
  * settings UI.
  *
  * Manages:
- * - Screen navigation: "home" | "hub" | <sectionId>
+ * - Screen navigation: "home" | "hub" | "history" | <sectionId>
+ * - Review of the changes before they are sent
  * - draft vs saved (flat, keyed by field key)
  * - Section-scoped Apply/Reset/dirty
  * - Confirm modal state for destructive fields
@@ -16,14 +17,18 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { RefreshCw } from "lucide-react";
+import { History, RefreshCw } from "lucide-react";
+import { useInfiniteQuery } from "@tanstack/react-query";
+import { deviceCommandsService } from "@/api";
 import { Button } from "./primitives";
 import { ConfirmModal } from "./ConfirmModal";
+import { ReviewDialog } from "./ReviewDialog";
+import { HistoryScreen } from "./screens/HistoryScreen";
 import { HomeScreen } from "./screens/HomeScreen";
 import { SettingsHub } from "./screens/SettingsHub";
 import { GroupDetailScreen } from "./screens/GroupDetailScreen";
 import { SettingsUpdateError, useDeviceSettingsV2 } from "@/hooks/useDeviceSettingsV2";
-import { resolveProfile } from "./profiles";
+import { resolveProfile, strategyKeyForProfile, withAllSettings } from "./profiles";
 import type { DeviceProfile, Section, ScreenId } from "./profiles/types";
 
 const clone = <T,>(o: T): T => JSON.parse(JSON.stringify(o));
@@ -95,25 +100,6 @@ export interface SettingsScreenProps {
   readOnlyReason?: string;
 }
 
-/** Which register id is the "energy strategy" for this profile.
- *  Must match the exact register-map id so writes/reads land on the
- *  right register:
- *   - senergy   → hybrid_work_mode  (reg 8448, 5-value enum)
- *   - powdrive  → solar_priority    (Battery First / Load First)
- *   - voltronic → set_output_priority (serial command POPxx) */
-function strategyKeyForProfile(profile: DeviceProfile): string {
-  switch (profile.id) {
-    case "senergy":
-      return "hybrid_work_mode";
-    case "powdrive":
-      return "solar_priority";
-    case "voltronic":
-      return "set_output_priority";
-    default:
-      return "hybrid_work_mode";
-  }
-}
-
 export function SettingsScreen({
   deviceId,
   serial,
@@ -122,7 +108,8 @@ export function SettingsScreen({
   readOnly,
   readOnlyReason,
 }: SettingsScreenProps) {
-  const profile = resolveProfile(protocol);
+  const homeProfile = resolveProfile(protocol);
+  const profile = useMemo(() => homeProfile && withAllSettings(homeProfile), [homeProfile]);
   // Always call hooks unconditionally — bail-out UI happens at the bottom
   // via a conditional render.
   const strategyKey = profile ? strategyKeyForProfile(profile) : "work_mode";
@@ -164,6 +151,20 @@ export function SettingsScreen({
   const [pending, setPending] = useState<
     Record<string, "apply" | "reset" | null>
   >({});
+  const [historyFrom, setHistoryFrom] = useState("home");
+  /** Section whose changes are being reviewed before sending. */
+  const [reviewing, setReviewing] = useState<string | null>(null);
+
+  // Comes from our own records: asks nothing of the inverter.
+  const history = useInfiniteQuery({
+    queryKey: ["setting-changes", deviceId],
+    queryFn: ({ pageParam }) => deviceCommandsService.getSettingChanges(deviceId, pageParam),
+    initialPageParam: 0,
+    getNextPageParam: (last, pages) => (last.has_more ? pages.length * 20 : undefined),
+    enabled: !!profile,
+  });
+  const lastWrites = history.data?.pages[0]?.last_writes;
+
   const [confirming, setConfirming] = useState<{
     label: string;
     apply: () => void;
@@ -249,6 +250,8 @@ export function SettingsScreen({
                     <span className="whitespace-pre-line">{describeFailure(e, profile)}</span>
                   ),
                 });
+              } finally {
+                void history.refetch();
               }
             },
           },
@@ -260,9 +263,10 @@ export function SettingsScreen({
         });
       } finally {
         setPending((p) => ({ ...p, [sectionId]: null }));
+        void history.refetch();
       }
     },
-    [sectionPatch, update, settings],
+    [sectionPatch, update, settings, profile, history.refetch],
   );
 
   const resetCard = useCallback(
@@ -300,7 +304,7 @@ export function SettingsScreen({
   // Group Detail: fetch on open if needed.
   useEffect(() => {
     if (!profile) return;
-    if (screen === "home" || screen === "hub") return;
+    if (screen === "home" || screen === "hub" || screen === "history") return;
     const section = profile.sections[screen];
     if (!section) return;
     fetch(sectionFieldKeys(section));
@@ -308,8 +312,8 @@ export function SettingsScreen({
   }, [screen]);
 
   const anyHubDirty = useMemo(
-    () => (profile ? profile.hubGroupIds.some(isSectionDirty) : false),
-    [profile, isSectionDirty],
+    () => (homeProfile ? homeProfile.hubGroupIds.some(isSectionDirty) : false),
+    [homeProfile, isSectionDirty],
   );
 
   if (!profile) {
@@ -333,8 +337,23 @@ export function SettingsScreen({
     ? new Date(lastSyncedAt).toLocaleTimeString()
     : null;
 
+  const historyButton = (
+    <Button
+      variant="outline"
+      onClick={() => {
+        setHistoryFrom(screen);
+        setScreen("history");
+      }}
+      aria-label="Change history"
+    >
+      <History className="w-3.5 h-3.5" />
+      <span className="hidden sm:inline">History</span>
+    </Button>
+  );
+
   const header = (
     <div className="flex items-center gap-1.5 shrink-0">
+      {historyButton}
       <Button variant="outline" onClick={refresh} pending={hook.inFlightKeys.size > 0}>
         {hook.inFlightKeys.size === 0 && <RefreshCw className="w-3.5 h-3.5" />}
         Refresh
@@ -353,7 +372,7 @@ export function SettingsScreen({
           patch={patch}
           pending={pending}
           isSectionDirty={isSectionDirty}
-          applyCard={applyCard}
+          applyCard={setReviewing}
           resetCard={resetCard}
           requestConfirm={requestConfirm}
           onOpenHub={() => setScreen("hub")}
@@ -375,6 +394,19 @@ export function SettingsScreen({
           isSectionDirty={isSectionDirty}
           onOpenGroup={(id) => setScreen(id)}
           onBack={() => setScreen("home")}
+          right={historyButton}
+        />
+      )}
+      {screen === "history" && (
+        <HistoryScreen
+          profile={profile}
+          saves={history.data?.pages.flatMap((p) => p.saves) ?? []}
+          loading={history.isFetching}
+          failed={history.isError}
+          hasMore={history.hasNextPage}
+          onMore={() => void history.fetchNextPage()}
+          onRetry={() => void history.refetch()}
+          onBack={() => setScreen(historyFrom)}
         />
       )}
       {screen !== "home" &&
@@ -388,12 +420,13 @@ export function SettingsScreen({
             patch={patch}
             pending={pending[screen] ?? null}
             dirty={isSectionDirty(screen)}
-            applyCard={() => applyCard(screen)}
+            applyCard={() => setReviewing(screen)}
             resetCard={() => resetCard(screen)}
             requestConfirm={requestConfirm}
             onBack={() => setScreen("hub")}
             readOnly={readOnly}
             lockedKeys={hook.lockedKeys}
+            lastWrites={lastWrites}
             unread={
               // Show the section as soon as any of it was read; a field the
               // inverter did not answer for says so on its own row.
@@ -403,6 +436,18 @@ export function SettingsScreen({
             }
           />
         )}
+      {reviewing && (
+        <ReviewDialog
+          profile={profile}
+          changes={sectionPatch(reviewing)}
+          saved={settings}
+          onCancel={() => setReviewing(null)}
+          onConfirm={() => {
+            setReviewing(null);
+            void applyCard(reviewing);
+          }}
+        />
+      )}
       {confirming && (
         <ConfirmModal
           fieldLabel={confirming.label}

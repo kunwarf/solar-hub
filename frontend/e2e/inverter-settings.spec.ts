@@ -68,6 +68,15 @@ async function openGroup(page: Page, title: string) {
 const row = (page: Page, label: string) =>
   page.getByText(label, { exact: true }).locator('xpath=ancestor::div[contains(@class,"border-b")][1]');
 
+/** Apply, then agree to the listed changes. */
+async function apply(page: Page, screenshot?: string) {
+  await page.getByRole('button', { name: 'Apply' }).first().click();
+  const review = page.getByRole('alertdialog');
+  await expect(review).toBeVisible();
+  if (screenshot) await page.screenshot({ path: screenshot, animations: 'disabled' });
+  await review.getByRole('button', { name: 'Send to inverter' }).click();
+}
+
 /** Value the inverter itself reports, read again through the API. */
 async function onDevice(request: APIRequestContext, headers: Record<string, string>, id: string, key: string) {
   const url = `${API}/devices/${id}/commands`;
@@ -95,7 +104,7 @@ test('Powdrive: one read on open, only the changed value is sent and saved', asy
   const input = row(page, 'Max charge current').getByRole('spinbutton');
   const next = (await input.inputValue()) === '42' ? 43 : 42;
   await input.fill(String(next));
-  await page.getByRole('button', { name: 'Apply' }).click();
+  await apply(page);
   await expect(page.getByText('Saved and checked on the inverter')).toBeVisible({ timeout: 45_000 });
   await page.screenshot({ path: info.outputPath('saved.png') });
 
@@ -112,7 +121,7 @@ test('Senergy: a value above the rated power is refused with the reason', async 
 
   await openGroup(page, 'Charging & discharging limits');
   await row(page, 'Max charge power').getByRole('spinbutton').fill('90000');
-  await page.getByRole('button', { name: 'Apply' }).click();
+  await apply(page);
   await expect(page.getByText('Not everything was saved')).toBeVisible({ timeout: 45_000 });
   await expect(page.getByText(/^Max charge power: not accepted \(Value 90000 exceeds this inverter's limit \d+\)$/)).toBeVisible();
   await page.screenshot({ path: info.outputPath('refused.png') });
@@ -135,7 +144,7 @@ test('Senergy: an option and a time show their real values and are saved', async
   const time = row(page, 'Window 1 — Start').locator('input[type="time"]');
   const [clock, hhmm] = (await time.inputValue()) === '06:45' ? ['17:05', 1705] : ['06:45', 645];
   await time.fill(clock);
-  await page.getByRole('button', { name: 'Apply' }).click();
+  await apply(page);
   await expect(page.getByText('Saved and checked on the inverter')).toBeVisible({ timeout: 45_000 });
   await page.screenshot({ path: info.outputPath('option.png') });
   expect(seen.writes).toEqual([{ charge_frequency_1: next, charge_start_time_1: hhmm }]);
@@ -150,7 +159,7 @@ test('Voltronic: strategy is saved', async ({ page, request }, info) => {
   const before = await onDevice(request, headers, DEVICE.voltronic, 'set_output_priority');
   const [next, label] = before === 'sbu' ? ['solar', 'Solar First'] : ['sbu', 'Solar → Battery → Utility'];
   await page.getByText(label, { exact: true }).click();
-  await page.getByRole('button', { name: 'Apply' }).first().click();
+  await apply(page);
   await expect(page.getByText('Saved and checked on the inverter')).toBeVisible({ timeout: 45_000 });
   await page.screenshot({ path: info.outputPath('voltronic.png'), fullPage: true });
   expect(seen.writes).toEqual([{ set_output_priority: next }]);
@@ -174,4 +183,81 @@ test('A viewer sees the settings but cannot change them', async ({ page, request
   });
   expect(refused.status()).toBe(403);
   expect(seen.writes).toEqual([]);
+});
+
+test('Changes are reviewed first, then show an owner and a history', async ({ page, request }, info) => {
+  const seen = record(page);
+  const headers = await login(page, request);
+  const id = DEVICE.powdrive;
+  const before = await onDevice(request, headers, id, 'battery_equalization_day_cycle');
+  const next = before === 45 ? 46 : 45;
+  await open(page, id);
+  await page.getByRole('button', { name: /All settings/ }).click();
+  for (const title of ['Energy strategy', 'Battery backup reserve', 'Grid charging', 'Grid export']) {
+    await expect(page.getByRole('heading', { name: title, exact: true }).or(page.getByText(title, { exact: true })).first()).toBeVisible();
+  }
+  await page.screenshot({ path: info.outputPath('hub.png'), fullPage: true });
+  await page.getByRole('button', { name: /Equalization/ }).click();
+  const field = row(page, 'Cycle interval');
+  await expect(field.getByRole('spinbutton')).toHaveValue(String(before), { timeout: 45_000 });
+  await field.getByRole('spinbutton').fill(String(next));
+
+  // Going back sends nothing and keeps the edit.
+  await page.getByRole('button', { name: 'Apply' }).click();
+  const review = page.getByRole('alertdialog');
+  await expect(review).toContainText('Send 1 change to the inverter?');
+  await expect(review.getByRole('listitem')).toHaveText(new RegExp(`Cycle interval\\s*${before} days\\s*→\\s*${next} days`));
+  await review.getByRole('button', { name: 'Go back' }).click();
+  await expect(field.getByRole('spinbutton')).toHaveValue(String(next));
+  expect(seen.writes).toEqual([]);
+
+  await apply(page, info.outputPath('review.png'));
+  await expect(page.getByText('Saved and checked on the inverter')).toBeVisible({ timeout: 45_000 });
+  await expect(field.getByText(/^Set by you · /)).toBeVisible();
+  await page.screenshot({ path: info.outputPath('owner.png') });
+  expect(seen.writes).toEqual([{ battery_equalization_day_cycle: next }]);
+
+  const reads = seen.reads.length;
+  await page.getByRole('button', { name: 'Back', exact: true }).click();
+  await page.getByRole('button', { name: 'Change history' }).click();
+  const entry = page.getByRole('region', { name: 'Changes by You' }).filter({ hasText: 'Cycle interval' }).first();
+  await expect(entry).toContainText(`${before} days`);
+  await expect(entry).toContainText(`${next} days`);
+  await page.screenshot({ path: info.outputPath('history.png') });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(async () => {
+    const box = await entry.boundingBox();
+    expect(box!.x).toBeGreaterThanOrEqual(0);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(390);
+  }).toPass({ timeout: 5_000 });
+  await page.screenshot({ path: info.outputPath('history-phone.png') });
+  await page.getByRole('button', { name: 'Back', exact: true }).click();
+  await expect(page.getByText('All settings', { exact: true })).toBeVisible();
+  expect(seen.reads).toHaveLength(reads); // the history asks nothing of the inverter
+  expect(seen.errors).toEqual([]);
+});
+
+test('Powdrive: one weekday of the schedule is switched', async ({ page, request }, info) => {
+  const seen = record(page);
+  const headers = await login(page, request);
+  await open(page, DEVICE.powdrive);
+  const before = Number(await onDevice(request, headers, DEVICE.powdrive, 'tou_weekdays'));
+  const selling = await onDevice(request, headers, DEVICE.powdrive, 'tou_selling');
+  await openGroup(page, 'TOU schedule');
+  const saturday = page.getByRole('button', { name: 'Sat', exact: true });
+  await expect(saturday).toHaveAttribute('aria-pressed', String((before & 32) !== 0));
+  await saturday.click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(async () => {
+    const box = await saturday.boundingBox();
+    expect(box!.x + box!.width).toBeLessThanOrEqual(390);
+  }).toPass({ timeout: 5_000 });
+  await page.screenshot({ path: info.outputPath('weekdays-phone.png') });
+  await apply(page, info.outputPath('review.png'));
+  await expect(page.getByText('Saved and checked on the inverter')).toBeVisible({ timeout: 45_000 });
+  expect(seen.writes).toEqual([{ tou_weekdays: before ^ 32 }]);
+  expect(await onDevice(request, headers, DEVICE.powdrive, 'tou_weekdays')).toBe(before ^ 32);
+  // Shares its register with the days and must not change with them.
+  expect(await onDevice(request, headers, DEVICE.powdrive, 'tou_selling')).toBe(selling);
+  expect(seen.errors).toEqual([]);
 });

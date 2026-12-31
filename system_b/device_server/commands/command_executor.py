@@ -3,6 +3,7 @@ Command executor for Modbus devices.
 
 Executes commands by translating them to Modbus register write operations.
 """
+import asyncio
 import json
 import logging
 from dataclasses import dataclass
@@ -40,6 +41,8 @@ STATUS_REJECTED = "rejected"            # invalid, read-only, refused or not kep
 STATUS_NOT_CONFIRMED = "not_confirmed"  # written, but the read-back failed
 STATUS_NOT_WRITTEN = "not_written"      # valid, but the request was aborted
 STATUS_ROLLED_BACK = "rolled_back"      # written, then restored to the old value
+
+_CONFIRM_AGAIN_AFTER = 1.0  # seconds before a failed read-back is tried once more
 
 
 _KNOWN_READABLE_SPANS: Dict[str, List[Tuple[int, int]]] = {}
@@ -1000,6 +1003,12 @@ class ModbusCommandExecutor:
             after, verify_errors = await self._read_setting_words(
                 adapter, [targets[k]["reg"] for k in check_keys], traffic, protocol_id
             )
+            if verify_errors:
+                await asyncio.sleep(_CONFIRM_AGAIN_AFTER)
+                again, verify_errors = await self._read_setting_words(
+                    adapter, [targets[k]["reg"] for k in verify_errors], traffic, protocol_id
+                )
+                after.update(again)
             for key in check_keys:
                 r, target = results[key], targets[key]
                 if key in verify_errors:

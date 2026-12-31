@@ -1657,10 +1657,28 @@ class TCPCommandAdapter:
         # 4. One read to verify what was sent.
         touched = sent + unknown
         if touched:
-            try:
-                after, verify_errors = await self._voltronic_read_settings(touched)
-            except RuntimeError as e:  # family cannot change mid-command
-                after, verify_errors = {}, {k: str(e) for k in touched}
+            after: Dict[str, Any] = {}
+            verify_errors: Dict[str, str] = {}
+            check = touched
+            for attempt in (1, 2):
+                if attempt == 2:
+                    # Once more: read what could not be read, and send again
+                    # what got no answer and did not arrive.
+                    lost = [k for k in unknown
+                            if k in after and same(after[k], results[k]["previous"])]
+                    check = lost + [k for k in touched if k not in after]
+                    if not check:
+                        break
+                    await asyncio.sleep(1.0)
+                    for key in lost:
+                        item = resolved[key]
+                        await self.execute_voltronic_command(item["command_type"], item["params"])
+                try:
+                    values, errors = await self._voltronic_read_settings(check)
+                except RuntimeError as e:  # family cannot change mid-command
+                    values, errors = {}, {k: str(e) for k in check}
+                after.update(values)
+                verify_errors = errors
             for key in touched:
                 r = results[key]
                 if key in verify_errors or key not in after:

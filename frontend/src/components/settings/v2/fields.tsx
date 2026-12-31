@@ -10,6 +10,7 @@
  */
 import type { FlatField, SelectOption } from "./profiles/types";
 import { FieldHelpPopover } from "./primitives";
+import { clockFromHhmm, formatValue, WEEKDAYS, type Owner } from "./settingValue";
 
 /* ------------------------------------------------------------------ */
 /* Individual controls                                                 */
@@ -125,6 +126,48 @@ export function TimeField({
   );
 }
 
+/** Seven day buttons; bit 0 of the value is Monday. */
+export function WeekdaysField({
+  value,
+  onChange,
+  disabled,
+}: {
+  value: number;
+  onChange: (v: number) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <div className="flex flex-wrap gap-1" role="group" aria-label="Active days">
+      {WEEKDAYS.map((day, i) => {
+        const on = (value & (1 << i)) !== 0;
+        return (
+          <button
+            key={day}
+            type="button"
+            aria-pressed={on}
+            disabled={disabled}
+            onClick={() => onChange(value ^ (1 << i))}
+            className={`min-w-[42px] rounded-md border px-1.5 py-2 text-[13px] focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-600 disabled:opacity-50 ${
+              on
+                ? "bg-blue-600 border-blue-600 text-white"
+                : "border-zinc-300 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300"
+            }`}
+          >
+            {day}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+const OWNER_CLASS: Record<Owner["kind"], string> = {
+  user: "text-blue-700 dark:text-blue-300",
+  goal: "text-emerald-700 dark:text-emerald-400",
+  device: "text-amber-700 dark:text-amber-400",
+  none: "text-zinc-500 dark:text-zinc-400",
+};
+
 /* ------------------------------------------------------------------ */
 /* Row wrapper                                                         */
 /* ------------------------------------------------------------------ */
@@ -134,18 +177,21 @@ export function FieldRow({
   destructive,
   reg,
   description,
+  owner,
   children,
 }: {
   label: string;
   destructive?: boolean;
   reg?: string;
   description?: string;
+  owner?: Owner;
   children: React.ReactNode;
 }) {
   return (
     <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3 py-3 border-b border-zinc-100 dark:border-zinc-800 last:border-b-0">
+      <div className="min-w-0">
       <span className="text-[13.5px] text-zinc-700 dark:text-zinc-300 flex items-center gap-1.5 flex-wrap">
-        {label}
+        <span>{label}</span>
         {description && <FieldHelpPopover description={description} />}
         {reg && (
           <span className="font-mono text-[10px] text-zinc-400 dark:text-zinc-500">
@@ -158,6 +204,15 @@ export function FieldRow({
           </span>
         )}
       </span>
+        {owner && (
+          <p className={`mt-0.5 text-[12px] ${OWNER_CLASS[owner.kind]}`}>
+            {owner.text}
+            {owner.detail && (
+              <span className="text-zinc-500 dark:text-zinc-400">. {owner.detail}</span>
+            )}
+          </p>
+        )}
+      </div>
       {children}
     </div>
   );
@@ -166,12 +221,6 @@ export function FieldRow({
 /* ------------------------------------------------------------------ */
 /* Dispatcher                                                          */
 /* ------------------------------------------------------------------ */
-
-/** Inverters hold a time of day as one number: 630 is 06:30. */
-export function clockFromHhmm(hhmm: number): string {
-  const digits = String(hhmm).padStart(4, "0");
-  return `${digits.slice(0, 2)}:${digits.slice(2)}`;
-}
 
 /** On/off in the form the device reports it: 1/0 for registers, true/false
  *  for Voltronic flags.  Otherwise switching on and off again looks changed. */
@@ -186,6 +235,7 @@ export function SchemaField({
   requestConfirm,
   disabled,
   locked,
+  owner,
 }: {
   field: FlatField;
   value: any;
@@ -194,6 +244,8 @@ export function SchemaField({
   disabled?: boolean;
   /** The server reports this setting as read-only for now. */
   locked?: boolean;
+  /** Who decided the value the inverter has now. */
+  owner?: Owner;
 }) {
   // Destructive fields go through the confirm modal — matches the memory's
   // established "type serial to confirm" pattern.
@@ -206,10 +258,9 @@ export function SchemaField({
   if (value === undefined || value === null) {
     control = <span className="text-[13px] text-zinc-400 dark:text-zinc-500">Not read</span>;
   } else if (locked) {
-    const label = field.options?.find((o) => o.value === value)?.label;
     control = (
       <span className="text-[13px] text-zinc-600 dark:text-zinc-300">
-        {field.type === "toggle" ? (value ? "On" : "Off") : (label ?? String(value))}
+        {formatValue(field, value)}
         <span className="ml-2 text-zinc-500 dark:text-zinc-400">Read-only for now</span>
       </span>
     );
@@ -234,6 +285,8 @@ export function SchemaField({
     );
   } else if (field.type === "toggle") {
     control = <ToggleField checked={!!value} onChange={(on) => commit(sameKind(value, on))} disabled={disabled} />;
+  } else if (field.type === "weekdays") {
+    control = <WeekdaysField value={Number(value)} onChange={commit} disabled={disabled} />;
   } else if (field.type === "time") {
     control = (
       <TimeField
@@ -251,6 +304,7 @@ export function SchemaField({
       destructive={field.destructive}
       reg={field.reg}
       description={field.description}
+      owner={owner}
     >
       {control}
     </FieldRow>

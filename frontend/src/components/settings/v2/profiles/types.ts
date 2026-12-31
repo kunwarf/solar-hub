@@ -54,10 +54,13 @@ export interface SelectOption {
 export interface FlatField {
   key: string;
   label: string;
-  type: "number" | "select" | "toggle" | "time";
+  /** weekdays: 7 bits, bit 0 is Monday */
+  type: "number" | "select" | "toggle" | "time" | "weekdays";
   unit?: string;
   step?: number;
   options?: SelectOption[];
+  /** Option for a raw value that holds more than the option itself. */
+  valueForOption?: (raw: any) => number | string;
   destructive?: boolean;
   reg?: string;
   /** Visible only when another field has this value. */

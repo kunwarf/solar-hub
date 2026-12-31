@@ -35,10 +35,10 @@ const BLUE = "#3b82f6";
 const GRAY = "#a1a1aa";
 
 // Prog fields expand to 30 flat fields for the schedule group.
-const progFields = (min: number, max: number, prop: string, unit: string, step = 1) =>
+const progFields = (prop: string, label: string, unit: string, step = 1) =>
   [1, 2, 3, 4, 5, 6].map((i) => ({
     key: `prog${i}_${prop}`,
-    label: `Prog ${i} — ${prop.replace(/_/g, " ")}`,
+    label: `Prog ${i} — ${label}`,
     type: "number" as const,
     unit,
     step,
@@ -165,6 +165,17 @@ export const powdriveProfile: DeviceProfile = {
       fields: [
         { key: "battery_capacity_ah", label: "Battery capacity", type: "number", unit: "Ah", step: 1 },
         {
+          key: "battery_type",
+          label: "Battery type",
+          type: "select",
+          destructive: true,
+          options: [
+            { value: 0, label: "Lead-acid" },
+            { value: 1, label: "Lithium" },
+          ],
+          description: "Must match the battery that is connected.",
+        },
+        {
           key: "battery_mode_source",
           label: "Battery is controlled by",
           type: "select",
@@ -217,6 +228,7 @@ export const powdriveProfile: DeviceProfile = {
       title: "Voltage thresholds",
       description: "Voltage floors and ceilings for charge/discharge decisions.",
       fields: [
+        { key: "battery_absorption_voltage_v", label: "Absorption voltage", type: "number", unit: "V", step: 0.1 },
         { key: "battery_floating_voltage_v", label: "Float voltage", type: "number", unit: "V", step: 0.1 },
         { key: "battery_low_voltage_v", label: "Low-battery alarm", type: "number", unit: "V", step: 0.1 },
         {
@@ -263,8 +275,26 @@ export const powdriveProfile: DeviceProfile = {
       title: "Peak shaving",
       description: "Cap on how much power the inverter draws from grid or generator.",
       fields: [
-        { key: "gen_peak_shaving_power_w", label: "Generator peak shaving", type: "number", unit: "W", step: 100 },
-        { key: "grid_peak_shaving_power_w", label: "Grid peak shaving", type: "number", unit: "W", step: 100 },
+        {
+          key: "gen_peak_shaving_enable",
+          label: "Limit generator power",
+          type: "select",
+          options: [
+            { value: 2, label: "Off" },
+            { value: 3, label: "On" },
+          ],
+        },
+        { key: "gen_peak_shaving_power_w", label: "Generator power limit", type: "number", unit: "W", step: 100 },
+        {
+          key: "grid_peak_shaving_enable",
+          label: "Limit grid power",
+          type: "select",
+          options: [
+            { value: 2, label: "Off" },
+            { value: 3, label: "On" },
+          ],
+        },
+        { key: "grid_peak_shaving_power_w", label: "Grid power limit", type: "number", unit: "W", step: 100 },
       ],
     },
 
@@ -307,14 +337,15 @@ export const powdriveProfile: DeviceProfile = {
       title: "TOU schedule (6 programs)",
       description: "Time-of-Use windows for charging and discharging. Values map to Powdrive Prog 1–6 registers.",
       fields: [
+        { key: "tou_weekdays", label: "Active days", type: "weekdays" as const },
         ...[1, 2, 3, 4, 5, 6].map((i) => ({
           key: `prog${i}_time`,
           label: `Prog ${i} — start time`,
           type: "time" as const,
         })),
-        ...progFields(0, 20000, "power_w", "W", 100),
-        ...progFields(40, 62, "voltage_v", "V", 0.1),
-        ...progFields(0, 100, "capacity_pct", "%"),
+        ...progFields("power_w", "power", "W", 100),
+        ...progFields("voltage_v", "battery voltage", "V", 0.1),
+        ...progFields("capacity_pct", "battery level", "%"),
         ...[1, 2, 3, 4, 5, 6].map((i) => ({
           key: `prog${i}_charge_mode`,
           label: `Prog ${i} — charge mode`,
@@ -340,6 +371,15 @@ export const powdriveProfile: DeviceProfile = {
         { key: "smartload_off_capacity_pct", label: "Turn off below SOC", type: "number", unit: "%", step: 1 },
         { key: "smartload_on_voltage_v", label: "Turn on above voltage", type: "number", unit: "V", step: 0.1 },
         { key: "smartload_on_capacity_pct", label: "Turn on above SOC", type: "number", unit: "%", step: 1 },
+        {
+          key: "smartload_on_grid_always_on",
+          label: "Always on while the grid is available",
+          type: "select",
+          options: [
+            { value: 2, label: "Off" },
+            { value: 3, label: "On" },
+          ],
+        },
       ],
     },
 
@@ -418,6 +458,19 @@ export const powdriveProfile: DeviceProfile = {
           type: "number",
           description: "Raw register value. Its meaning is still being confirmed.",
         },
+        {
+          key: "microinverter_export_cutoff",
+          label: "Micro-inverter export cutoff",
+          type: "select",
+          options: [
+            { value: 2, label: "Off" },
+            { value: 3, label: "On" },
+          ],
+        },
+        { key: "grid_voltage_high_v", label: "Disconnect above grid voltage", type: "number", unit: "V", step: 0.1, destructive: true },
+        { key: "grid_voltage_low_v", label: "Disconnect below grid voltage", type: "number", unit: "V", step: 0.1, destructive: true },
+        { key: "grid_frequency_high_hz", label: "Disconnect above grid frequency", type: "number", unit: "Hz", step: 0.01, destructive: true },
+        { key: "grid_frequency_low_hz", label: "Disconnect below grid frequency", type: "number", unit: "Hz", step: 0.01, destructive: true },
         { key: "max_solar_sell_power_w", label: "Max solar sell power", type: "number", unit: "W", step: 100 },
         { key: "tou_selling", label: "TOU selling", type: "toggle" },
         {
