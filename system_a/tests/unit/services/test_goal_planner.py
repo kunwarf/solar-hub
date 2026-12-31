@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from system_a.app.application.services.goal_planner import FOREVER, Fixed, Home, Window, clock, make_plan, timeline
+from system_a.app.application.services.goal_planner import FOREVER, Fixed, Home, Window, clock, make_plan, replay, stored_setup, timeline
 
 CASES = json.loads((Path(__file__).parent / "data" / "goal_plans.json").read_text())
 
@@ -86,3 +86,39 @@ def test_just_before_sunset_charging_goes_on_into_the_night():
     home = Home(soc=30, battery_kwh=15, load=[.6] * 112, pv=sun, pv_low=sun, start=16.75)
     windows = make_plan(home, "self").windows
     assert windows[0].start == 16.75 and windows[0].end > 18
+
+
+@pytest.mark.parametrize("today", ["full", "nogrid", "away", "safe"])
+@pytest.mark.parametrize("start", [6, 13.5, 19, 27])
+def test_just_for_today_keeps_every_limit(today, start):
+    for case in CASES:
+        home = _home(case, start)
+        plan = _plan(case, home, today=today)
+        assert all(start <= w.start < w.end <= 34 for w in plan.windows)
+        assert max(plan.day.grid_in) <= max(home.limit_kw, max(home.load)) + 1e-6
+        assert timeline(home, plan)[-1]["end"] == "06:00"
+        if today == "nogrid":
+            assert plan.windows == ()
+
+
+def test_charge_to_100_now_fills_the_battery_and_holds_it():
+    home = _low_battery()
+    plan = make_plan(home, "care", today="full")
+    assert plan.windows[0].start == 6 and plan.windows[0].soc == 100 and plan.setup.charge_stop == 100
+    assert plan.day.soc_at(18) > 95
+
+
+def test_not_today_is_as_safe_as_the_plan_and_sells_nothing_first():
+    for case in CASES:
+        home = _home(case)
+        plan, safe = _plan(case, home), _plan(case, home, today="safe")
+        assert safe.setup.first is False
+        assert safe.weakest[0] >= plan.weakest[0] - .5 and safe.day.missing <= plan.day.missing + .1
+        assert len(set(safe.setup.keep)) == 1
+
+
+def test_a_stored_plan_gives_the_same_day_again():
+    for case in CASES:
+        home = _home(case)
+        plan = _plan(case, home)
+        assert replay(home, json.loads(json.dumps(stored_setup(plan)))).soc == pytest.approx(plan.day.soc, abs=.5)

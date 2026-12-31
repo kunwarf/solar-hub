@@ -14,6 +14,7 @@ import {
   AlertTriangle,
   ZapOff,
   Activity,
+  CalendarCheck,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -24,6 +25,7 @@ const navItems = [
   { title: "Dashboard", url: "/", icon: LayoutDashboard },
   { title: "Devices", url: "/devices", icon: Cpu },
   { title: "Telemetry", url: "/telemetry", icon: Activity },
+  { title: "Daily results", url: "/results", icon: CalendarCheck },
   { title: "Outages", url: "/outages", icon: ZapOff },
   { title: "Alert Center", url: "/alerts", icon: AlertTriangle },
   { title: "Smart Scheduler", url: "/scheduler", icon: Brain },

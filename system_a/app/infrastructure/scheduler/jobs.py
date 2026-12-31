@@ -13,6 +13,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 logger = logging.getLogger(__name__)
 
 ALERT_LOCK = 0x414C5254      # any number that no other advisory lock uses
+GOAL_LOCK = 0x474F414C
 
 
 def register_jobs(scheduler: AsyncIOScheduler) -> None:
@@ -66,6 +67,17 @@ def register_jobs(scheduler: AsyncIOScheduler) -> None:
         misfire_grace_time=30,
     )
 
+    # Daily plans, their results, and automatic planning
+    scheduler.add_job(
+        goal_job,
+        IntervalTrigger(minutes=2),
+        id="goal_days",
+        name="Daily plans of the inverters (every 2 min)",
+        replace_existing=True,
+        max_instances=1,
+        misfire_grace_time=30,
+    )
+
     # AI jobs: outage detection + future insight prefetch
     from .ai_jobs import register_ai_jobs
     register_ai_jobs(scheduler)
@@ -102,6 +114,21 @@ async def alert_job() -> None:
             await uow.commit()
     except Exception as e:
         logger.error("Alert job failed: %s", e, exc_info=True)
+
+
+async def goal_job() -> None:
+    """Plan the day of every inverter, compare it the next morning, and send it where a person allowed that."""
+    from sqlalchemy import func, select
+
+    from ...application.services.goal_day_service import check_all_inverters
+    from ...infrastructure.database.connection import get_unit_of_work
+
+    try:
+        async with get_unit_of_work() as uow:
+            if await uow._session.scalar(select(func.pg_try_advisory_xact_lock(GOAL_LOCK))):
+                await check_all_inverters()
+    except Exception as e:
+        logger.error("Goal job failed: %s", e, exc_info=True)
 
 
 async def sync_hourly_job() -> None:

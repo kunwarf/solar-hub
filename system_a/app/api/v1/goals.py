@@ -2,32 +2,32 @@
 Goals: the owner picks what the inverter should work towards, sees the plan,
 and approves it.  Nothing is sent without that approval.
 """
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Literal, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
 from ..dependencies import get_current_user, get_system_b_client_instance, get_telemetry_cache, get_unit_of_work
 from .device_commands import UpdateSettingsResponse, check_device_access, send_settings
 from ...application.interfaces.unit_of_work import UnitOfWork
 from ...application.services import goal_settings as gs
-from ...application.services.goal_planner import GOALS
+from ...application.services import goal_day_service as days
+from ...application.services.goal_planner import GOALS, TODAY
 from ...application.services import site_demand_service
-from ...application.services.goal_service import SUGGESTION_DAYS, GoalError, peak_hours, preview
-from ...application.services.outage_prediction_service import OutagePredictionService
+from ...application.services.goal_service import SUGGESTION_DAYS, GoalError, peak_hours
 from ...config import get_settings
 from ...domain.entities.device import DeviceType
 from ...domain.entities.user import User
 from ...infrastructure.cache.telemetry_cache import TelemetryCacheReader
-from ...infrastructure.database.connection import DatabaseManager
 from ...infrastructure.database.models.inverter_goal_model import InverterGoalModel
 from ...infrastructure.external.system_b_client import SystemBClient, SystemBClientError
 
 router = APIRouter(prefix="/devices", tags=["Goals"])
 
 Goal = Literal["self", "sell", "care"]
+Today = Literal["full", "nogrid", "away", "pause", "safe"]
 
 
 class GoalResponse(BaseModel):
@@ -41,12 +41,16 @@ class GoalResponse(BaseModel):
     can_send: bool = Field(..., description="Plans for this inverter type were tested on a real unit")
     peak_hours: Optional[List[int]] = Field(None, description="First and last hour of the evening peak price, if any")
     setting_keys: List[str] = Field(..., description="Settings to read before a preview")
+    automatic: bool = Field(False, description="The system sends the plans itself")
+    can_automate: bool = Field(False, description="A person may switch that on now")
+    today: Optional[Today] = Field(None, description="What a person asked for just for today")
 
 
 class PreviewRequest(BaseModel):
     goal: Goal
     save_for_peak: bool = False
     settings: Dict[str, Any] = Field(..., description="What the inverter holds now")
+    today: Optional[Today] = None
 
 
 class ChooseRequest(BaseModel):
@@ -60,6 +64,15 @@ class ApproveRequest(BaseModel):
     changes: Dict[str, Any] = Field(..., min_length=1, description="The changes the person was shown")
     previous: Dict[str, Any] = Field(default_factory=dict, description="The values before them")
     reason: Optional[str] = Field(None, max_length=300)
+    today: Optional[Today] = Field(None, description="Ends by itself at 06:00")
+
+
+class TodayRequest(BaseModel):
+    today: Optional[Today] = Field(None, description="null goes back to the plan of the goal")
+
+
+class AutomaticRequest(BaseModel):
+    automatic: bool
 
 
 class DemandRequest(BaseModel):
@@ -80,8 +93,17 @@ async def _inverter(device_id: UUID, user: User, uow: UnitOfWork, require_manage
     return device, family
 
 
-def _can_send(family: str) -> bool:
-    return family in get_settings().goal_families
+def _can_send(family: str, device) -> bool:
+    return get_settings().may_send_goal(family, device.serial_number)
+
+
+def _day(stored: Optional[InverterGoalModel]) -> Optional[int]:
+    return (datetime.now(timezone.utc) - stored.started_at).days + 1 if stored and stored.started_at else None
+
+
+def _can_automate(stored: Optional[InverterGoalModel], family: str, device) -> bool:
+    """After the days of suggestions, and only where sending was tested."""
+    return bool(stored and stored.goal and _day(stored) > SUGGESTION_DAYS and _can_send(family, device))
 
 
 def _check_goal(goal: str, family: str) -> None:
@@ -111,8 +133,10 @@ async def get_goal(
     return GoalResponse(
         goal=stored.goal if stored else None,
         save_for_peak=stored.save_for_peak if stored else False,
-        day=(datetime.now(timezone.utc) - stored.started_at).days + 1 if stored and stored.started_at else None,
-        goals=gs.goals_of(family), can_send=_can_send(family), peak_hours=peak, setting_keys=gs.keys_to_read(family),
+        day=_day(stored), goals=gs.goals_of(family), can_send=_can_send(family, device), peak_hours=peak,
+        setting_keys=gs.keys_to_read(family), automatic=bool(stored and stored.automatic),
+        can_automate=_can_automate(stored, family, device),
+        today=stored.today_now(datetime.now(timezone.utc)) if stored else None,
     )
 
 
@@ -128,21 +152,12 @@ async def preview_goal(
     device, family = await _inverter(device_id, current_user, uow)
     _check_goal(request.goal, family)
     site = await uow.sites.get_by_id(device.site_id)
-    devices = await uow.devices.get_by_site_id(device.site_id)
     try:
-        writes = (await system_b_client.get_setting_changes(device_id, limit=1))["last_writes"]
-        return await preview(
-            device=device, site=site,
-            site_inverters=sum(d.device_type == DeviceType.INVERTER for d in devices),
-            family=family, goal=request.goal, save_for_peak=request.save_for_peak, values=request.settings,
-            stored=await uow.inverter_goals.get(device_id),
-            last_writes={w["key"]: w for w in writes},
-            telemetry=await cache.get_telemetry(device.serial_number),
-            prediction=await OutagePredictionService(DatabaseManager.get_session_factory()).predict(device.site_id),
-            system_b=system_b_client,
-            demand=await site_demand_service.current(uow, system_b_client, site),
-            peak=peak_hours(await site_demand_service.billing_settings(uow, site)),
-        )
+        plan = await days.make_preview(
+            uow, system_b_client, cache, device, site, family, request.goal, request.save_for_peak, request.settings,
+            request.today)
+        plan.pop("expected")
+        return plan
     except GoalError as e:
         raise HTTPException(status.HTTP_409_CONFLICT, str(e))
     except SystemBClientError:
@@ -182,7 +197,7 @@ async def approve_goal(
 ) -> UpdateSettingsResponse:
     device, family = await _inverter(device_id, current_user, uow, require_manage=True)
     _check_goal(request.goal, family)
-    if not _can_send(family):
+    if not _can_send(family, device):
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             "Plans for this type of inverter are suggestions only, until they are tested on a real one")
@@ -195,9 +210,124 @@ async def approve_goal(
 
     stored = await _stored_goal(device_id, current_user, uow)
     _choose(stored, request.goal, request.save_for_peak)
-    stored.baseline = {**{k: v for k, v in request.previous.items() if k in request.changes}, **stored.baseline}
+    before = {k: v for k, v in request.previous.items() if k in request.changes}
+    stored.baseline = {**before, **stored.baseline}
+    site = await uow.sites.get_by_id(device.site_id)
+    if request.today:
+        # The first values count, when one choice for today follows another
+        restore = stored.today_restore or {}
+        _set_today(stored, request.today, site)
+        stored.today_restore = {**before, **restore}
+    else:
+        stored.today, stored.today_until, stored.today_restore = None, None, {}
+    await _note(uow, device, site, "safe" if request.today == "safe" else "approved",
+                (f"“{TODAY[request.today]}” was sent" if request.today else "The plan was approved and sent")
+                + f" by {current_user.full_name}.")
     await uow.commit()
     return sent
+
+
+def _set_today(stored: InverterGoalModel, today: str, site) -> None:
+    local = datetime.now(days.zone_of(site))
+    stored.today = today
+    stored.today_until = days.day_start(days.day_of(local) + timedelta(days=1), local.tzinfo)
+
+
+async def _note(uow: UnitOfWork, device, site, how: Optional[str], text: str) -> None:
+    """Write what a person did into the results of the day."""
+    now = datetime.now(days.zone_of(site))
+    row = await uow.inverter_goals.day(device.id, days.day_of(now))
+    if row:
+        row.how = how or row.how
+        await uow.inverter_goals.log(device.id, row.day, now, text, "person")
+
+
+@router.put(
+    "/{device_id}/goal/today", status_code=status.HTTP_204_NO_CONTENT,
+    summary="Set or end what counts just for today")
+async def set_today(
+    device_id: UUID,
+    request: TodayRequest,
+    current_user: User = Depends(get_current_user),
+    uow: UnitOfWork = Depends(get_unit_of_work),
+) -> None:
+    """The next check, within 2 minutes, makes the new plan or puts the settings back."""
+    device, family = await _inverter(device_id, current_user, uow, require_manage=True)
+    stored = await uow.inverter_goals.get(device_id)
+    if request.today and not (stored and stored.goal and _can_send(family, device)):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Nothing is sent to this inverter yet, so there is nothing to change")
+    if request.today not in (None, stored and stored.today) and not stored.automatic:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Look at the plan for this first, then approve it")
+    if stored is None or request.today == stored.today_now(datetime.now(timezone.utc)):
+        return
+    stored = await _stored_goal(device_id, current_user, uow)
+    site = await uow.sites.get_by_id(device.site_id)
+    if request.today:
+        _set_today(stored, request.today, site)
+        text = f"“{TODAY[request.today]}” was chosen by {current_user.full_name}, until 06:00."
+    else:
+        text = f"Back to the plan of the goal, chosen by {current_user.full_name}."
+        stored.today = stored.today_until = None
+    await _note(uow, device, site, None, text)
+    await uow.commit()
+
+
+@router.put(
+    "/{device_id}/goal/automatic", status_code=status.HTTP_204_NO_CONTENT,
+    summary="Let the system send the plans itself, or go back to suggestions")
+async def set_automatic(
+    device_id: UUID,
+    request: AutomaticRequest,
+    current_user: User = Depends(get_current_user),
+    uow: UnitOfWork = Depends(get_unit_of_work),
+) -> None:
+    device, family = await _inverter(device_id, current_user, uow, require_manage=True)
+    if request.automatic and not _can_automate(await uow.inverter_goals.get(device_id), family, device):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"Automatic planning opens after {SUGGESTION_DAYS} days of suggestions, once this type of inverter was tested")
+    stored = await _stored_goal(device_id, current_user, uow)
+    if bool(stored.automatic) == request.automatic:
+        return
+    stored.automatic = request.automatic
+    if request.automatic:
+        stored.automatic_at, stored.automatic_by = stored.updated_at, current_user.id
+    elif stored.today == "pause":
+        stored.today = stored.today_until = None
+    await _note(uow, device, await uow.sites.get_by_id(device.site_id), None,
+                f"Automatic planning was switched {'on' if request.automatic else 'off'} by {current_user.full_name}.")
+    await uow.commit()
+
+
+@router.get("/{device_id}/goal/days", summary="The plans of the past days and what really happened, newest first")
+async def goal_days(
+    device_id: UUID,
+    limit: int = Query(30, ge=1, le=90),
+    current_user: User = Depends(get_current_user),
+    uow: UnitOfWork = Depends(get_unit_of_work),
+) -> List[Dict[str, Any]]:
+    await _inverter(device_id, current_user, uow)
+    return [
+        {"day": row.day.isoformat(), "goal": row.goal, "how": row.how, "events": row.events, "result": row.result,
+         # Only the plan of today is shown in full
+         "plan": {k: v for k, v in row.plan.items() if k not in ("setup", "level")},
+         "latest": None if i else {k: v for k, v in row.latest.items() if k not in ("setup", "level")}}
+        for i, row in enumerate(await uow.inverter_goals.days(device_id, limit))
+    ]
+
+
+@router.get("/{device_id}/goal/learned", summary="What was learned about this home")
+async def goal_learned(
+    device_id: UUID,
+    current_user: User = Depends(get_current_user),
+    uow: UnitOfWork = Depends(get_unit_of_work),
+    system_b_client: SystemBClient = Depends(get_system_b_client_instance),
+) -> Dict[str, Any]:
+    device, _ = await _inverter(device_id, current_user, uow)
+    try:
+        return await days.learned(uow, system_b_client, device, await uow.sites.get_by_id(device.site_id))
+    except SystemBClientError:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "The history of this home could not be read. Try again.")
 
 
 @router.post(

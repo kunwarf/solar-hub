@@ -32,7 +32,7 @@ def register_all_jobs(scheduler: AsyncIOScheduler, redis_url: str) -> None:
         cycle_settlement_check_job,
     )
     from app.infrastructure.scheduler.ai_jobs import outage_detection_job
-    from app.infrastructure.scheduler.jobs import alert_job, site_demand_job
+    from app.infrastructure.scheduler.jobs import alert_job, goal_job, site_demand_job
 
     # ── Daily billing ─────────────────────────────────────────────────────────
     # Lock TTL = 23 hours. Job runs once per day, execution takes ~30 seconds.
@@ -92,7 +92,20 @@ def register_all_jobs(scheduler: AsyncIOScheduler, redis_url: str) -> None:
         misfire_grace_time=30,
     )
 
+    # ── Daily plans of the inverters ──────────────────────────────────────────
+    # Has its own database lock too. Needs the same GOAL_SEND_FAMILIES as System A.
+    scheduler.add_job(
+        goal_job,
+        IntervalTrigger(minutes=2),
+        id="goal_days",
+        name="Daily plans of the inverters (every 2 min)",
+        replace_existing=True,
+        max_instances=1,
+        misfire_grace_time=30,
+    )
+
     logger.info(
-        "Registered %d scheduler jobs: daily_billing, cycle_settlement_check, outage_detection, site_demand, alerts",
-        5,
+        "Registered %d scheduler jobs: daily_billing, cycle_settlement_check, outage_detection, site_demand, alerts, "
+        "goal_days",
+        6,
     )

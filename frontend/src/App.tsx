@@ -37,6 +37,7 @@ import Profile from "./pages/Profile";
 import AlertCenter from "./pages/AlertCenter";
 import Outages from "./pages/Outages";
 import Savings from "./pages/Savings";
+import DailyResults from "./pages/DailyResults";
 import UserManagement from "./pages/UserManagement";
 import Commissioning from "./pages/Commissioning";
 import Install from "./pages/Install";
@@ -107,6 +108,7 @@ const App = () => (
                               <Route path="/profile" element={<ProtectedRoute><Profile /></ProtectedRoute>} />
                               <Route path="/alerts" element={<ProtectedRoute><AlertCenter /></ProtectedRoute>} />
                               <Route path="/outages" element={<ProtectedRoute><Outages /></ProtectedRoute>} />
+                              <Route path="/results" element={<ProtectedRoute><DailyResults /></ProtectedRoute>} />
                               <Route path="/savings" element={<ProtectedRoute><Savings /></ProtectedRoute>} />
                               <Route path="/commissioning" element={<ProtectedRoute><Commissioning /></ProtectedRoute>} />
                               <Route path="/devices/claim" element={<ProtectedRoute><ClaimDevice /></ProtectedRoute>} />

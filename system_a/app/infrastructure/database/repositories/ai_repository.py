@@ -121,6 +121,9 @@ class SQLAlchemyGridOutageRepository:
         Returns rows: {slot_start, slot_end, hit_count, day_count, rate}.
         day_count is every such weekday since the first recorded outage, with or
         without one, up to yesterday. One day alone is no pattern.
+
+        rate starts from how often any day had one in that slot, which counts
+        like two days, and moves to this weekday as more of them are seen.
         """
         rows = await self._session.execute(
             text("""
@@ -132,20 +135,19 @@ class SQLAlchemyGridOutageRepository:
                 ),
                 today AS (SELECT (now() AT TIME ZONE 'Asia/Karachi')::date AS day),
                 sampled AS (
-                    SELECT COUNT(*) AS days
+                    SELECT COUNT(*) FILTER (WHERE EXTRACT(ISODOW FROM d) - 1 = :dow) AS days, COUNT(*) AS all_days
                     FROM generate_series((SELECT MIN(day) FROM past)::timestamp,
                                          (SELECT day FROM today) - interval '1 day', interval '1 day') AS d
-                    WHERE EXTRACT(ISODOW FROM d) - 1 = :dow
                 )
                 SELECT (started_hour_pkt / :slot_h) * :slot_h AS slot_start,
-                       COUNT(DISTINCT past.day)               AS hit_count,
-                       sampled.days                           AS day_count
+                       COUNT(DISTINCT past.day) FILTER (WHERE day_of_week = :dow) AS hit_count,
+                       sampled.days                           AS day_count,
+                       COUNT(DISTINCT past.day) / sampled.all_days::float         AS any_day
                 FROM past, today, sampled
-                WHERE day_of_week = :dow
-                  AND past.day < today.day
+                WHERE past.day < today.day
                   AND ended_at IS NOT NULL
                   AND sampled.days >= 2
-                GROUP BY slot_start, sampled.days
+                GROUP BY slot_start, sampled.days, sampled.all_days
                 ORDER BY slot_start
             """),
             {
@@ -161,7 +163,7 @@ class SQLAlchemyGridOutageRepository:
                 "slot_end": row.slot_start + slot_hours,
                 "hit_count": row.hit_count,
                 "day_count": row.day_count,
-                "rate": row.hit_count / row.day_count,
+                "rate": (row.hit_count + 2 * row.any_day) / (row.day_count + 2),
             }
             for row in rows.fetchall()
         ]

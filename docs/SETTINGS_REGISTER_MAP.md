@@ -282,7 +282,7 @@ The settings page starts with three goals: **Maximise self-sufficiency** (with t
 ### Going live
 1. Run the System A migration `20261231_goal01` first. It only adds the table `inverter_goals`.
 2. Deploy System B before System A (new hourly endpoint). With an older System B the plan uses a typical day.
-3. `GOAL_SEND_FAMILIES` is empty by default: plans are shown but cannot be sent. Add `powdrive` or `senergy` only after the supervised test of that family on a real inverter. Do not add `voltronic` before step 7.
+3. `GOAL_SEND_FAMILIES` is empty by default: plans are shown but cannot be sent. Add `powdrive` or `senergy` only after the supervised test of that family on a real inverter. Do not add `voltronic`: its timed charging from our server is not built.
 
 ### Tests
 `tests/unit/services` in System A, `GoalPanel.test.ts`, and `frontend/e2e/inverter-goals.spec.ts` (run on its own, with `GOAL_SEND_FAMILIES=powdrive,senergy`).
@@ -309,3 +309,39 @@ The settings page starts with three goals: **Maximise self-sufficiency** (with t
 - Slowing down a charge while it runs, and not starting everything together after an outage, come with automatic planning (step 7).
 
 **Going live:** System A migration `20261231_demand01` (only adds a table), then System B, then System A.
+
+## Daily results, "just for today" and automatic planning (step 7, 2026-12-31)
+
+**One job.** `goal_job` runs every 2 minutes in the scheduler (`goal_day_service.py`) and looks at every inverter in use, 8 at a time. Each day from 06:00 to 06:00 is one row in `goal_days`:
+- After 06:00 it reads the settings once and stores the plan. An inverter without a chosen goal gets suggestions for self-sufficiency.
+- After 06:30 the next morning it compares that first plan with the hourly averages, the recorded power cuts and the highest demand (`compare`). For a day whose plan was not sent it also calculates what the plan would have reached.
+- `GET /devices/{id}/goal/days` and `/goal/learned` feed the page **Daily results** (`/results`).
+
+**Predictions** (`forecast.py`, plain Python). Three models each for home use and sun: average, recent days count more, and a regression on how far off yesterday was. Each home's last 14 days are predicted as if they had not happened yet, and the model with the smallest error is used. The rest of today's sun follows what the panels made so far. The battery margin above the predicted need is what 9 of 10 nights needed, between 10% and 60% (20% until 10 nights are known). The chance of a power cut starts from all days and moves to the weekday as more of them are seen.
+
+**Just for today.** Charge to 100% now, no grid charging, we are away, pause, and "Not today" (the safe setting). They end at 06:00. Without automatic planning a person approves the plan for it, and the job puts the earlier settings back afterwards, except those a person changed in the meantime.
+
+**Automatic planning** sends only when all of these are true: a person switched it on, that person may still manage the inverter, 14 days of suggestions have passed, and the inverter type (`GOAL_SEND_FAMILIES`) or this one inverter (`GOAL_SEND_SERIALS`) is released. Limits:
+
+| What | Limit |
+|---|---|
+| Saves of the same setting | 6 a day |
+| New plans | 12 a day, at least 10 minutes apart |
+| Leaving the plan | more than 10% battery away for 30 minutes |
+| After a power cut | 5 to 8 minutes of steady grid first |
+| A failed read or save | one more try, then 30 minutes of rest, and a line in the daily results |
+| Live readings older than 10 minutes | nothing is planned or sent |
+
+If the last 30 minutes of import pass the ceiling while the grid charges the battery, charging is slowed. Settings are read again before every automatic plan, so what somebody set at the inverter stays.
+
+### Approval, step by step
+1. **Everywhere, from the first day:** plans and daily results for every inverter. Nothing is sent.
+2. **Supervised test, one unit of each type:** put its serial number in `GOAL_SEND_SERIALS`, approve a plan while somebody stands next to it, compare the inverter's screen with the plan, use "Back to my goal now", and check the screen again.
+3. **Release the type:** add it to `GOAL_SEND_FAMILIES`. Owners can then approve the plan of a day.
+4. **Automatic:** 14 days after a goal was chosen, the owner of each inverter can switch it on, pause it, or switch it off.
+
+`GOAL_SEND_FAMILIES` and `GOAL_SEND_SERIALS` must be the same for System A and the scheduler.
+
+**Going live:** migration `20261231_goal02` (one table, new columns with defaults), then restart System A and the scheduler, and build the website.
+
+**Not built:** timed grid charging for Voltronic from our server.

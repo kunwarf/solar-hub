@@ -80,6 +80,8 @@ export interface SettingChangesResponse {
 }
 
 export type GoalId = 'self' | 'sell' | 'care';
+/** What a person asks for just for today */
+export type TodayId = 'full' | 'nogrid' | 'away' | 'pause' | 'safe';
 
 export interface GoalState {
   goal: GoalId | null;
@@ -94,6 +96,84 @@ export interface GoalState {
   peak_hours?: [number, number] | null;
   /** Settings to read before asking for a plan */
   setting_keys: string[];
+  /** The system sends the plans itself */
+  automatic?: boolean;
+  /** The days of suggestions and the test are done, so a person may switch that on */
+  can_automate?: boolean;
+  today?: TodayId | null;
+}
+
+/** What is stored of a plan: hourly averages from 06:00, null for hours before the plan */
+export interface DayPlan {
+  start: number;
+  load: (number | null)[];
+  pv: (number | null)[];
+  grid: (number | null)[];
+  soc: (number | null)[];
+  outages: [number, number][];
+  steps: [number, number][];
+  planned_at: string;
+  headline: string;
+  timeline: GoalPlan['timeline'];
+  why: string[];
+  notes: string[];
+  today: TodayId | null;
+  models?: { load: string; pv: string };
+  spare?: number;
+}
+
+export interface DayFigures {
+  own: number;
+  load: number;
+  pv: number;
+  bought: number;
+  low: number;
+  demand: number | null;
+}
+
+export interface GoalDay {
+  /** The day it started, at 06:00 */
+  day: string;
+  goal: GoalId;
+  how: 'suggested' | 'approved' | 'automatic' | 'safe';
+  events: { at: string; text: string; kind: 'info' | 'sent' | 'problem' | 'person' }[];
+  plan: DayPlan;
+  /** Only for the newest day */
+  latest: DayPlan | null;
+  /** null until the day is over */
+  result: {
+    /** False: too many readings are missing to compare */
+    complete: boolean;
+    soc: (number | null)[];
+    load: (number | null)[];
+    pv: (number | null)[];
+    grid: (number | null)[];
+    cuts: [number, number][];
+    expected?: DayFigures;
+    actual?: DayFigures;
+    /** How far the prediction was off, in percent */
+    off?: { load: number | null; pv: number | null };
+    /** Own energy had the suggestion been sent */
+    with_plan?: number | null;
+  } | null;
+}
+
+/** Lists start with Monday, and with midnight */
+export interface Learned {
+  days: number;
+  weekdays: number[];
+  by_weekday: boolean;
+  /** False: a typical home is used until there are 3 days */
+  used: boolean;
+  load_kw: number[][];
+  assumed_kw: number[];
+  pv_kwh: number;
+  pv_low_kwh: number;
+  cuts: { start: number; end: number; seen: number; of: number }[][];
+  models: { load: string; pv: string };
+  /** Error of each model on the last days, in percent */
+  errors: { load?: Record<string, number>; pv?: Record<string, number> };
+  spare: number;
 }
 
 export interface GoalFacts {
@@ -119,6 +199,7 @@ export interface GoalPlan {
   goal: GoalId;
   goal_name: string;
   save_for_peak: boolean;
+  today?: TodayId | null;
   planned_at: string;
   level: 'good' | 'warn' | 'bad';
   headline: string;
@@ -294,12 +375,14 @@ class DeviceCommandsService {
     deviceId: string,
     goal: GoalId,
     saveForPeak: boolean,
-    settings: Record<string, any>
+    settings: Record<string, any>,
+    today?: TodayId
   ): Promise<GoalPlan> {
     const response = await apiClient.post<GoalPlan>(`/devices/${deviceId}/goal/preview`, {
       goal,
       save_for_peak: saveForPeak,
       settings,
+      today,
     });
     return response.data;
   }
@@ -317,6 +400,7 @@ class DeviceCommandsService {
       changes,
       previous,
       reason: plan.reason,
+      today: plan.today,
     });
     return response.data;
   }
@@ -324,6 +408,25 @@ class DeviceCommandsService {
   /** Correct the highest demand from a bill; null returns to the measured value */
   async correctHighestDemand(deviceId: string, cycleStart: string, kw: number | null): Promise<void> {
     await apiClient.put(`/devices/${deviceId}/highest-demand`, { cycle_start: cycleStart, kw });
+  }
+
+  /** Automatic only: set what counts just for today. null ends it, in every mode */
+  async setToday(deviceId: string, today: TodayId | null): Promise<void> {
+    await apiClient.put(`/devices/${deviceId}/goal/today`, { today });
+  }
+
+  /** Let the system send the plans itself, or go back to suggestions */
+  async setAutomatic(deviceId: string, automatic: boolean): Promise<void> {
+    await apiClient.put(`/devices/${deviceId}/goal/automatic`, { automatic });
+  }
+
+  /** The plans of the past days and what really happened, newest first */
+  async getGoalDays(deviceId: string): Promise<GoalDay[]> {
+    return (await apiClient.get<GoalDay[]>(`/devices/${deviceId}/goal/days`)).data;
+  }
+
+  async getLearned(deviceId: string): Promise<Learned> {
+    return (await apiClient.get<Learned>(`/devices/${deviceId}/goal/learned`)).data;
   }
 
   /** Let the goal decide about these settings again */

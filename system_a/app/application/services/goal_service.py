@@ -4,20 +4,21 @@ Collects what is known about a home and makes the plan for its inverter.
 import asyncio
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from statistics import median
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from ...infrastructure.external.system_b_client import SystemBClient, SystemBClientError
+from . import forecast
 from . import goal_settings as gs
-from .goal_planner import DAY_START, FOREVER, GOALS, HORIZON, MIN_BILLED, PEAK, SLOTS, STEP, Home, clock, hour_of, make_plan, timeline, with_fast_charging
+from .goal_planner import AWAY_USE, DAY_START, FOREVER, GOALS, HORIZON, MIN_BILLED, PEAK, SLOTS, STEP, Home, clock, hour_of, make_plan, stored_setup, timeline, with_fast_charging
 
 logger = logging.getLogger(__name__)
 
 HISTORY_DAYS = 14           # solar changes with the season
+PV_DAYS = 28                # the older half only to test the models
 LOAD_DAYS = 56              # eight of each weekday
 MIN_DAYS = 3                # below this a typical day is used
 SUGGESTION_DAYS = 14
@@ -39,6 +40,9 @@ class DayProfile:
     pv: List[float]
     pv_low: List[float]
     days: int
+    spare: float = forecast.SPARE                   # more than predicted, to have enough for the night
+    models: Dict[str, str] = field(default_factory=lambda: {"load": "average", "pv": "average"})
+    errors: Dict[str, Dict[str, int]] = field(default_factory=dict)     # of each model, in %
 
 
 def _typical(pv_kw: float, kwh: float) -> DayProfile:
@@ -52,36 +56,41 @@ def _typical(pv_kw: float, kwh: float) -> DayProfile:
 def profile_from(load: List[Tuple[datetime, float]], pv: List[Tuple[datetime, float]], pv_kw: float,
                  kwh: float = TYPICAL_KWH) -> DayProfile:
     """
-    The typical day from hourly averages in kW (local time).  Solar of a poor
-    day is what three out of four days reach.  After two weeks home use is
-    learned for each weekday: the more of that weekday were seen, the more it
-    counts against the average of all days.
+    The next days from hourly averages in kW (local time), with the model that
+    was closest for this home, see forecast.py.
     """
     typical = _typical(pv_kw, kwh)
-    days = len({t.date() for t, _ in load})
+    used, sun = forecast.by_day(load), forecast.by_day(pv)
+    days = len(used)
     if days < MIN_DAYS:
         return typical
+    today = max(used) + timedelta(days=1)
+    recent = {d: v for d, v in sun.items() if d >= today - timedelta(days=HISTORY_DAYS)}
 
-    def by_hour(rows, pick, default):
-        hours: Dict[int, List[float]] = {}
-        for t, value in rows:
-            hours.setdefault(t.hour, []).append(max(0.0, value))
-        return [pick(hours[h]) if len(hours.get(h, [])) >= MIN_DAYS else default[h] for h in range(24)]
+    def known(curve, history, default) -> List[float]:
+        """An hour with too few readings keeps the typical value."""
+        enough = [sum(v[h] is not None for v in history.values()) >= MIN_DAYS for h in range(24)]
+        return [curve[h] if curve and enough[h] else default[h] for h in range(24)]
 
-    expected = by_hour(pv, median, typical.pv)
-    low = by_hour(pv, lambda v: sorted(v)[(len(v) - 1) // 4], typical.pv_low)
-    every = by_hour(load, median, typical.load[0])
-    weekdays = [every] * 7
-    if days >= HISTORY_DAYS:
-        seen: Dict[Tuple[int, int], List[float]] = {}
-        for t, value in load:
-            seen.setdefault((t.weekday(), t.hour), []).append(max(0.0, value))
-        weekdays = [[(median(own) * len(own) + every[h] * 2) / (len(own) + 2)
-                     if (own := seen.get((d, h))) else every[h] for h in range(24)] for d in range(7)]
-    return DayProfile(weekdays, expected, [min(a, b * .75) for a, b in zip(low, expected)], days)
+    load_model, load_errors, tests = forecast.choose(forecast.LOAD_MODELS, used, LOAD_DAYS)
+    pv_model, pv_errors, _ = forecast.choose(forecast.SOLAR_MODELS, sun, HISTORY_DAYS)
+    ahead = {d.weekday(): known(forecast.LOAD_MODELS[load_model](used, d), used, typical.load[0])
+             for d in (today + timedelta(days=n) for n in range(7))}
+    expected = known(forecast.SOLAR_MODELS[pv_model](recent, today) if recent else None, recent, typical.pv)
+    # Solar of a poor day is what three out of four days reach
+    low = known([sorted(v)[(len(v) - 1) // 4] if (v := [d[h] for d in recent.values() if d[h] is not None]) else 0
+                 for h in range(24)], recent, typical.pv_low)
+    return DayProfile(
+        [ahead[d] for d in range(7)], expected, [min(a, b * .75) for a, b in zip(low, expected)], days,
+        forecast.spare_for(tests), {"load": load_model, "pv": pv_model}, {"load": load_errors, "pv": pv_errors})
 
 
-async def read_profile(system_b: SystemBClient, device_id: UUID, now: datetime, pv_kw: float, kwh: float) -> DayProfile:
+Hours = List[Tuple[datetime, float]]
+
+
+async def read_history(system_b: SystemBClient, device_id: UUID, now: datetime, load_days: int = LOAD_DAYS,
+                       pv_days: int = PV_DAYS) -> Tuple[Hours, Hours]:
+    """Home use and solar of the past days, as hourly averages in kW and local time."""
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
     def averages(metrics: Tuple[str, ...], days: int):
@@ -90,14 +99,17 @@ async def read_profile(system_b: SystemBClient, device_id: UUID, now: datetime, 
             today.astimezone(timezone.utc))
 
     try:
-        used, made = await asyncio.gather(averages(LOAD_METRICS, LOAD_DAYS), averages(PV_METRICS, HISTORY_DAYS))
+        used, made = await asyncio.gather(averages(LOAD_METRICS, load_days), averages(PV_METRICS, pv_days))
         hours = {**used, **made}
     except SystemBClientError as e:
         logger.warning("No history for the goal plan of %s: %s", device_id, e)
         hours = {}
+    return home_and_solar(hours, now.tzinfo)
 
+
+def home_and_solar(hours: Dict[str, Dict[datetime, float]], zone) -> Tuple[Hours, Hours]:
     def kw(watts: Dict[datetime, float]) -> List[Tuple[datetime, float]]:
-        return [(t.astimezone(now.tzinfo), w / 1000) for t, w in sorted(watts.items())]
+        return [(t.astimezone(zone), w / 1000) for t, w in sorted(watts.items())]
 
     load = next((hours[m] for m in LOAD_METRICS if hours.get(m)), {})
     strings: Dict[datetime, float] = {}
@@ -105,7 +117,26 @@ async def read_profile(system_b: SystemBClient, device_id: UUID, now: datetime, 
         for t, watts in hours.get(metric, {}).items():
             strings[t] = strings.get(t, 0) + watts
     pv = {**strings, **hours.get(PV_METRICS[0], {})}
-    return profile_from(kw(load), kw(pv), pv_kw, kwh)
+    return kw(load), kw(pv)
+
+
+async def read_profile(system_b: SystemBClient, device_id: UUID, now: datetime, pv_kw: float, kwh: float) -> DayProfile:
+    return profile_from(*await read_history(system_b, device_id, now), pv_kw, kwh)
+
+
+async def sun_so_far(system_b: SystemBClient, device_id: UUID, now: datetime, expected: List[float]) -> float:
+    """What to multiply the rest of today's solar with, from what the panels made so far."""
+    if not 8 <= now.hour < 18:
+        return 1.0
+    hour = now.replace(minute=0, second=0, microsecond=0)
+    try:
+        made = await system_b.get_hourly_averages(
+            device_id, list(PV_METRICS), hour.replace(hour=DAY_START).astimezone(timezone.utc),
+            hour.astimezone(timezone.utc))
+        _, pv = home_and_solar(made, now.tzinfo)
+    except SystemBClientError:
+        return 1.0
+    return forecast.corrected_by_today(expected, {t.hour: kw for t, kw in pv if t < hour})
 
 
 def expected_outages(prediction, start: float) -> List[Tuple[float, float]]:
@@ -148,14 +179,39 @@ def _lasts(hours: float) -> str:
     return "until the sun returns" if hours >= FOREVER else _duration(hours)
 
 
-def _own_share(day, home: Home) -> int:
+def own_share(used: float, bought: float, missing: float, soc0: float, soc1: float, battery_kwh: float) -> int:
     """
-    How much of what the home uses from now on does not come from the grid.
+    How much of what the home used (kWh) did not come from the grid.
     Grid energy that is still in the battery at the end was not used yet.
     """
-    used = sum(home.load[day.begin:]) * STEP
-    kept = max(0.0, (day.soc[-1] - day.soc0) / 100 * home.battery_kwh)
-    return round(100 * min(1.0, max(0.0, 1 - (max(0.0, day.bought - kept) + day.missing) / used)))
+    kept = max(0.0, (soc1 - soc0) / 100 * battery_kwh)
+    return round(100 * min(1.0, max(0.0, 1 - (max(0.0, bought - kept) + missing) / used))) if used > 0 else 100
+
+
+def _own_share(day, home: Home) -> int:
+    return own_share(sum(home.load[day.begin:]) * STEP, day.bought, day.missing, day.soc0, day.soc[-1], home.battery_kwh)
+
+
+def _expected(plan, home: Home, share: int) -> Dict[str, Any]:
+    """What is kept of a plan, to compare it with the day later: hourly values from 06:00 to 06:00."""
+    begin, day = plan.day.begin, plan.day
+
+    def hourly(at) -> List[Optional[float]]:
+        return [round(sum(at(i) for i in range(q, q + 4)) / 4, 3) if q >= begin else None for q in range(0, 96, 4)]
+
+    return {
+        "start": home.start, "battery_kwh": round(home.battery_kwh, 2), "share": share,
+        "limit_kw": home.limit_kw, "export_kw": home.export_kw, "battery_kw": home.battery_kw,
+        "load": hourly(lambda i: home.load[i]), "pv": hourly(lambda i: home.pv[i]),
+        "grid": hourly(lambda i: day.grid_in[i - begin]), "soc": hourly(lambda i: day.soc[i - begin]),
+        # per quarter hour, to notice when the day leaves the plan
+        "level": [round(x, 1) for x in day.soc[:96 - begin]],
+        "outages": [list(o) for o in home.outages], "missing": round(day.missing, 2),
+        "steps": [list(s) for s in plan.steps], "setup": stored_setup(plan),
+        "demand_kw": round(day.demand_kw * share, 2),
+        # charging may take the site up to here
+        "guard_kw": round(max(plan.ceiling_kw, day.demand_kw) * share, 2),
+    }
 
 
 def _demand(plan, demand: Dict[str, Any], home: Home, share: int, limit_w: Optional[int]) -> Dict[str, Any]:
@@ -172,6 +228,9 @@ def _demand(plan, demand: Dict[str, Any], home: Home, share: int, limit_w: Optio
     elif limit_w and home.min_billed and today <= billed_anyway + .05:
         text = (f"Today reaches {today:.1f} kW, at no extra cost. Your provider bills at least {billed_anyway:.1f} kW "
                 f"anyway, {home.min_billed:.0%} of the sanctioned load.")
+    elif today > ceiling + .05:
+        text = (f"Today can reach {today:.1f} kW, which would raise it. Charging is already as slow as staying ready for "
+                "an outage allows, or its times were set by a person and stay as they are.")
     else:
         text = (f"Today can reach {today:.1f} kW. Charging the battery is kept under {ceiling:.1f} kW, "
                 "which the home’s own use reaches anyway.")
@@ -188,9 +247,13 @@ async def preview(
     values: Dict[str, Any], stored, last_writes: Dict[str, Dict[str, Any]],
     telemetry: Optional[Dict[str, Any]], prediction, system_b: SystemBClient,
     demand: Optional[Dict[str, Any]] = None, peak: Optional[Tuple[int, int]] = PEAK,
-    now: Optional[datetime] = None,
+    today: Optional[str] = None, now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """The plan for the rest of today, in words and as settings.  Sends nothing."""
+    """
+    The plan for the rest of today, in words and as settings.  Sends nothing.
+    ``today`` is what a person asked for just for today.  "expected" is for the
+    daily results, not for the page.
+    """
     now = now or datetime.now(ZoneInfo(site.timezone or "Asia/Karachi"))
     config, share = site.configuration, max(1, site_inverters)
 
@@ -237,23 +300,26 @@ async def preview(
         system_b, device.id, now, float(config.system_capacity_kw) / share if config else inverter_kw,
         TYPICAL_KWH / share)
 
+    sunny = await sun_so_far(system_b, device.id, now, profile.pv)
+
     start = now.hour + now.minute // 15 * .25
     if start < DAY_START:
         start += 24
     hours = [hour_of(i) for i in range(SLOTS)]
+    use = AWAY_USE if today == "away" else 1
     home = Home(
         soc=soc, battery_kwh=battery_kwh, start=start,
-        load=[max(.05, profile.load[(now.weekday() + int(t) // 24 - int(start) // 24) % 7][int(t) % 24]) for t in hours],
-        pv=[(profile.pv if t < 30 else profile.pv_low)[int(t) % 24] for t in hours],
-        pv_low=[profile.pv_low[int(t) % 24] for t in hours],
+        load=[use * max(.05, profile.load[(now.weekday() + int(t) // 24 - int(start) // 24) % 7][int(t) % 24]) for t in hours],
+        pv=[(profile.pv if t < 30 else profile.pv_low)[int(t) % 24] * (sunny if t < 24 else 1) for t in hours],
+        pv_low=[profile.pv_low[int(t) % 24] * (min(1, sunny) if t < 24 else 1) for t in hours],
         outages=expected_outages(prediction, start),
         limit_kw=limit_kw, export_kw=export_kw, battery_kw=inverter_kw,
         demand_kw=((demand or {}).get("kw") or 0) / share,
         min_billed=MIN_BILLED if config is None or config.minimum_demand_pct is None
         else float(config.minimum_demand_pct) / 100,
-        peak=peak,
+        peak=peak, spare=profile.spare,
     )
-    plan = await asyncio.to_thread(make_plan, home, goal, save_for_peak, current.limits(start))
+    plan = await asyncio.to_thread(make_plan, home, goal, save_for_peak, current.limits(start), today)
 
     # What has to change on the inverter.
     changes, unread = [], []
@@ -281,6 +347,9 @@ async def preview(
         headline = f"If the grid fails {fails}, the battery lasts {_duration(hours_left)}"
 
     notes = []
+    if abs(sunny - 1) > .1:
+        notes.append(f"The panels made {'more' if sunny > 1 else 'less'} than expected so far, so the rest of today "
+                     f"is expected {abs(sunny - 1):.0%} {'higher' if sunny > 1 else 'lower'}.")
     if profile.days < SUGGESTION_DAYS:
         notes.append("Still learning this home. " + (
             f"The plan uses {profile.days} days of history." if profile.days else
@@ -309,7 +378,8 @@ async def preview(
               else "no outage expected")
     sun_kwh = sum(home.pv[i] for i in range(plan.day.begin, min(SLOTS, 96))) * .25
     return {
-        "goal": goal, "goal_name": GOALS[goal], "save_for_peak": save_for_peak,
+        "goal": goal, "goal_name": GOALS[goal], "save_for_peak": save_for_peak, "today": today,
+        "expected": {**_expected(plan, home, share), "models": profile.models, "spare": profile.spare},
         "planned_at": now.isoformat(), "level": level, "headline": headline,
         "battery_soc": soc, "now_lasts": _lasts(plan.hours_now),
         "weakest_at": None if hours_left >= FOREVER else clock(worst_at),

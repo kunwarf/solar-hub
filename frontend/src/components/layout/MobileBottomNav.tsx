@@ -13,6 +13,7 @@ import {
   Bell,
   HelpCircle,
   User,
+  CalendarCheck,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useTheme } from "@/hooks/use-theme";
@@ -27,6 +28,7 @@ const primaryNavItems = [
 ];
 
 const secondaryNavItems = [
+  { title: "Daily results", url: "/results", icon: CalendarCheck },
   { title: "Settings", url: "/settings", icon: Settings },
   { title: "Profile", url: "/profile", icon: User },
   { title: "Help", url: "/help", icon: HelpCircle },

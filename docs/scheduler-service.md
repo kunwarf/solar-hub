@@ -48,6 +48,9 @@ scheduled jobs, and belong to System B's device server.
 | `daily_billing` | 00:30 Asia/Karachi daily | Compute billing snapshots for all sites |
 | `cycle_settlement_check` | 15th of month, 01:00 | Safety net for billing cycle finalization |
 | `outage_detection` | Every 2 minutes | Detect grid outages from Redis telemetry |
+| `site_demand` | Hourly at :07 | Highest 30-minute demand of each bill |
+| `alerts` | Every 2 minutes | Open and close alerts in the app |
+| `goal_days` | Every 2 minutes | Daily plans of the inverters, their results, automatic planning |
 
 ---
 
