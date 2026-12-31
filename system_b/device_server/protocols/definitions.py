@@ -88,6 +88,13 @@ class PollingConfig:
     timeout: float = 5.0
     max_consecutive_failures: int = 5
     retry_delay: float = 1.0
+    # Address ranges [first, last] that rarely change (settings, nameplate,
+    # lifetime totals). Read every slow_interval seconds instead of every
+    # poll; the last values are reported in between.
+    # Never list daily counters: a remembered value would be stored as the
+    # first value of the new day after midnight.
+    slow_registers: List[List[int]] = field(default_factory=list)
+    slow_interval: float = 300.0
 
 
 @dataclass

@@ -531,6 +531,8 @@ class DashboardService {
   async getPowerFlow(siteId?: string): Promise<PowerFlowData> {
     const params: Record<string, string> = {};
     if (siteId) params.site_id = siteId;
+    // A page left open in a hidden tab does not need live readings
+    if (document.hidden) params.background = 'true';
 
     const response = await apiClient.get<PowerFlowData>(
       API_ENDPOINTS.dashboard.powerFlow,

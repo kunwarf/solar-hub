@@ -12,7 +12,7 @@ import json
 import logging
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import redis.asyncio as redis
 
@@ -31,6 +31,7 @@ class TelemetryCacheWriter:
 
     # Redis key patterns
     KEY_TELEMETRY = "device:{serial}:telemetry"
+    KEY_WATCHED = "device:{serial}:watched"  # Written by System A
     KEY_STATUS = "device:{serial}:status"
     KEY_LAST_SEEN = "device:{serial}:last_seen"
 
@@ -198,6 +199,24 @@ class TelemetryCacheWriter:
             logger.warning(f"Failed to cache telemetry for {serial_number}: {e}")
             self._connected = False
             return False
+
+    async def get_watched(self, serial_numbers: List[str]) -> Optional[set]:
+        """
+        Which of these devices someone is looking at right now.
+
+        System A sets the keys while a live page is open. Returns None if
+        Redis cannot be asked.
+        """
+        if self._client is None:
+            return None
+        try:
+            values = await self._client.mget(
+                [self.KEY_WATCHED.format(serial=s) for s in serial_numbers]
+            )
+        except Exception as e:
+            logger.warning(f"Failed to read watched devices: {e}")
+            return None
+        return {s for s, value in zip(serial_numbers, values) if value}
 
     async def delete_telemetry(self, serial_number: str) -> None:
         """Delete cached telemetry for a device (called on disconnect)."""

@@ -63,6 +63,10 @@ class TCPModbusAdapter:
         self.unit_id = protocol.modbus.unit_id if protocol.modbus else 1
         self.timeout = protocol.modbus.timeout if protocol.modbus else 5.0
 
+        # Rarely changing registers, see PollingConfig.slow_registers
+        self._slow_registers = protocol.polling.slow_registers
+        self._slow_interval = protocol.polling.slow_interval
+
         # Transaction tracking
         self._transaction_id = 0
 
@@ -380,6 +384,9 @@ class TCPModbusAdapter:
             except Exception:
                 await self._drain_stale_bytes()
                 raise
+            finally:
+                # Also after an error: the inverter may have applied it
+                self._forget_slow_values()
 
             logger.info(f"[SERVER<-DEVICE] WRITE SINGLE response: OK")
 
@@ -425,6 +432,9 @@ class TCPModbusAdapter:
             except Exception:
                 await self._drain_stale_bytes()
                 raise
+            finally:
+                # Also after an error: the inverter may have applied it
+                self._forget_slow_values()
 
             logger.info(f"[SERVER<-DEVICE] WRITE MULTIPLE response: OK")
 
@@ -517,6 +527,10 @@ class TCPModbusAdapter:
     #   inverter processes ~1-2 ms per register).
     _POLL_MAX_GAP = 0
     _POLL_MAX_CHUNK_SIZE = 60
+
+    # Overridden per instance from the protocol definition
+    _slow_registers: Any = ()
+    _slow_interval: float = 300.0
 
     def _build_read_plan(
         self,
@@ -676,6 +690,12 @@ class TCPModbusAdapter:
         for chunk in self._read_plan:
             if chunk.get("disabled"):
                 continue
+            if chunk.get("last_values") is not None:
+                if time.monotonic() - chunk["last_read"] < self._slow_interval:
+                    values.update(chunk["last_values"])
+                    continue
+                chunk["last_values"] = None
+            chunk_values: Dict[str, Any] = {}
             try:
                 chunk_words = await self._read_holding_regs(chunk["start"], chunk["count"])
             except Exception as exc:
@@ -729,9 +749,13 @@ class TCPModbusAdapter:
                     continue
                 try:
                     value = self._decode_words(entry["reg"], chunk_words[offset:end])
-                    values[entry["reg"]["id"]] = value
+                    chunk_values[entry["reg"]["id"]] = value
                 except Exception:
                     continue
+            values.update(chunk_values)
+            if self._is_slow_chunk(chunk):
+                chunk["last_values"] = chunk_values
+                chunk["last_read"] = time.monotonic()
 
         # Log summary with key metrics
         key_metrics = []
@@ -748,6 +772,18 @@ class TCPModbusAdapter:
             logger.info(f"Poll: {len(values)} regs | {' | '.join(key_metrics)}")
 
         return values
+
+    def _is_slow_chunk(self, chunk: Dict[str, Any]) -> bool:
+        """True if the whole chunk lies in one of the protocol's slow ranges."""
+        return any(
+            first <= chunk["start"] and chunk["end"] <= last
+            for first, last in self._slow_registers
+        )
+
+    def _forget_slow_values(self) -> None:
+        """Read everything again on the next poll (a setting was written)."""
+        for chunk in getattr(self, "_read_plan", None) or []:
+            chunk["last_values"] = None
 
     @staticmethod
     def _is_unsupported_register_error(exc: Exception) -> bool:

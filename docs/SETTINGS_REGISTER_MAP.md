@@ -224,3 +224,23 @@ Wi-Fi registers 0x3060-0x307F are never read or written.
 - The announced serial wins over the stored link, so a swapped inverter or logger is linked again by itself.
 - Loggers with older firmware are paired as before: the stored link, else the most recently registered logger. That guess can be wrong when two new loggers start within 10 minutes.
 - **Order when going live:** device server first, then the System B API, then the firmware. An older device server does not understand the 0x07 message.
+
+---
+
+## Lighter polling (step 3, 2026-12-31)
+
+| | Before | Someone is watching | Nobody is watching |
+|---|---|---|---|
+| Readings | every 10 s | every 10 s | once a minute |
+| Requests per reading, Powdrive | 29 | 14 | 14 |
+| Requests per reading, Senergy | 30 | 12 | 12 |
+
+Settings, nameplate and lifetime totals add 15 (Powdrive) or 18 (Senergy) requests every 5 minutes.
+
+- **Watching:** `/dashboard/power-flow` and `/devices/{id}/telemetry/realtime` set `device:{serial}:watched` in Redis for 40 s. A page in a hidden tab sends `background=true` and does not count. The device server checks the keys every 2 s and reads at once when a page opens. Home Assistant does not count as watching.
+- **Idle:** inverters only. Every inverter has its own fixed second, so each clock minute holds exactly one sample (battery energy is summed from 1-minute buckets). Batteries keep the 10 s rate: cell health needs at least 6 samples per bucket.
+- **Slow registers:** `slow_registers` in `protocols.yaml`. The last values are still reported with every reading. They are read again after any write. Never list daily counters there: a remembered value would be stored in the new day after midnight.
+- **Failures:** a failed reading is retried on the normal 10 s schedule with the existing back-off.
+- **If Redis cannot be read:** every inverter is polled every 10 s, as before.
+- **Switch off:** `DEVICE_POLLING_IDLE_INTERVAL=0`. Keep it at 60 or less: loggers reconnect after 120 s without a request.
+- **Order when going live:** System A before the device server. Otherwise no page counts as watching and live pages update once a minute.

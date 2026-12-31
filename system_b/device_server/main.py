@@ -121,6 +121,9 @@ class DeviceServer:
         )
 
         # Setup polling callbacks
+        self.polling_scheduler.set_get_watched(
+            lambda serials: self.redis_cache.get_watched(serials)
+        )
         self.polling_scheduler.set_on_telemetry(self._on_telemetry)
         self.polling_scheduler.set_on_device_offline(self._on_poll_device_offline)
         self.polling_scheduler.set_on_device_online(self._on_poll_device_online)

@@ -72,6 +72,7 @@ class PollingSettings(BaseSettings):
     )
 
     default_interval: int = Field(default=10, description="Default poll interval (seconds)")  # 10 seconds
+    idle_interval: int = Field(default=60, description="Inverter poll interval while nobody is watching (seconds); 0 = always use the normal interval")
     min_interval: int = Field(default=5, description="Minimum poll interval (seconds)")
     max_interval: int = Field(default=300, description="Maximum poll interval (seconds)")
     poll_timeout: float = Field(default=30.0, description="Timeout for each poll operation (seconds)")

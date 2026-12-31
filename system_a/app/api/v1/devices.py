@@ -870,6 +870,8 @@ async def get_device_realtime_telemetry(
     # Check access
     await check_site_access(device.site_id, current_user, uow)
 
+    await cache.mark_watched([device.serial_number])
+
     # Get telemetry from Redis cache using device serial number
     telemetry = await cache.get_telemetry(device.serial_number)
     device_status = await cache.get_status(device.serial_number)
