@@ -1528,6 +1528,37 @@
     }
   },
   {
+    "id": "grid_tied_stop_discharge_soc",
+    "name": "Stop using the battery at (grid on)",
+    "addr": 8522,
+    "type": "U16",
+    "rw": "RW",
+    "kind": "holding",
+    "size": 1,
+    "unit": "%",
+    "min": 0,
+    "max": 100,
+    "comment": "0x214A, from third-party projects for the same OEM; not in the V4.21 document",
+    "locked": "Read-only: register 0x214A is not in the vendor document and has not been tested on a real unit yet",
+    "poll": false
+  },
+  {
+    "id": "time_based_control_enable",
+    "name": "Follow the charging schedule",
+    "addr": 8524,
+    "type": "U16",
+    "rw": "RW",
+    "kind": "holding",
+    "size": 1,
+    "enum": {
+      "0x0000": "Disable",
+      "0x0001": "Enable"
+    },
+    "comment": "0x214C, from third-party projects for the same OEM; not in the V4.21 document",
+    "locked": "Read-only: register 0x214C is not in the vendor document and has not been tested on a real unit yet",
+    "poll": false
+  },
+  {
     "id": "off_grid_start_up_battery_capacity",
     "name": "Off-grid start-up battery capacity",
     "addr": 8479,

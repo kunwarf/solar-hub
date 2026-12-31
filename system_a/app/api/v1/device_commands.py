@@ -332,22 +332,38 @@ async def update_device_settings(
 ) -> UpdateSettingsResponse:
     """Update settings on the physical device."""
     await check_device_access(device_id, current_user, uow, require_manage=True)
-
-    # Get device to find site_id
     device = await uow.devices.get_by_id(device_id)
+    return await send_settings(
+        device, request.settings, current_user, system_b_client,
+        source="user", apply_immediately=request.apply_immediately)
 
+
+async def send_settings(
+    device,
+    settings: Dict[str, Any],
+    current_user: User,
+    system_b_client: SystemBClient,
+    *,
+    source: str,
+    apply_immediately: bool = True,
+    **origin: Any,
+) -> UpdateSettingsResponse:
+    """
+    Send a settings save to the inverter.  ``source`` is "user" or "goal";
+    a goal adds its name (goal) and the reason, which the history shows.
+    """
     try:
-        # Send update command to device via System B
         command_response = await system_b_client.send_command(
-            device_id=device_id,
+            device_id=device.id,
             site_id=device.site_id,
             command_type="update_settings",
             command_params={
-                "settings": request.settings,
-                "apply_immediately": request.apply_immediately,
+                "settings": settings,
+                "apply_immediately": apply_immediately,
                 "updated_by": str(current_user.id),
                 "updated_by_email": str(current_user.email),
-                "source": "user",
+                "source": source,
+                **origin,
             },
             device_serial=device.serial_number,  # Pass serial for direct lookup in System B
             priority=4,  # Lower runs first: saves go before reads (7)

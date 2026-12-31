@@ -366,6 +366,42 @@ class SystemBClient:
             logger.error("System B connection error: %s", e)
             raise SystemBClientError(f"Connection error: {str(e)}")
 
+    async def get_hourly_averages(
+        self,
+        device_id: UUID,
+        metric_names: List[str],
+        start_time: datetime,
+        end_time: datetime,
+    ) -> Dict[str, Dict[datetime, float]]:
+        """
+        Get hourly averages of several metrics: {metric: {hour: value}}.
+
+        Raises:
+            SystemBClientError: On API errors
+        """
+        try:
+            client = await self._get_client()
+            response = await client.get(
+                f"/api/v1/telemetry/hourly/{device_id}",
+                params={
+                    "metric": metric_names,
+                    "start_time": start_time.isoformat(),
+                    "end_time": end_time.isoformat(),
+                },
+            )
+            response.raise_for_status()
+            return {
+                metric: {datetime.fromisoformat(hour): value for hour, value in rows}
+                for metric, rows in response.json().items()
+            }
+        except httpx.HTTPStatusError as e:
+            raise SystemBClientError(
+                f"Failed to get hourly averages: {e.response.text}",
+                status_code=e.response.status_code,
+            )
+        except httpx.RequestError as e:
+            raise SystemBClientError(f"Connection error: {str(e)}")
+
     async def get_site_daily_peaks(
         self,
         site_id: UUID,

@@ -218,6 +218,15 @@ export const senergyProfile: DeviceProfile = {
       fields: [
         { key: "off_grid_mode", label: "Off-grid mode", type: "toggle", reg: "reg 8476" },
         {
+          key: "grid_tied_stop_discharge_soc",
+          label: "Keep for outages",
+          type: "number",
+          unit: "%",
+          step: 1,
+          reg: "reg 8522",
+          description: "With the grid on, the battery stops here and the rest is kept for an outage.",
+        },
+        {
           key: "inverter_control",
           label: "Inverter control",
           type: "select",
@@ -248,7 +257,15 @@ export const senergyProfile: DeviceProfile = {
       icon: createElement(ArrowDownCircle, { className: "w-5 h-5" }),
       title: "TOU charge windows",
       description: "Up to 3 daily windows where grid charges the battery.",
-      fields: ([1, 2, 3] as const).flatMap<FlatField>((n) => [
+      fields: [
+        {
+          key: "time_based_control_enable",
+          label: "Follow these windows",
+          type: "toggle",
+          reg: "reg 8524",
+          description: "Lets the inverter run the windows by itself.",
+        } as FlatField,
+        ...([1, 2, 3] as const).flatMap<FlatField>((n) => [
         {
           key: `charge_frequency_${n}`,
           label: `Window ${n} — Repeat`,
@@ -262,7 +279,8 @@ export const senergyProfile: DeviceProfile = {
         { key: `charge_end_time_${n}`, label: `Window ${n} — End`, type: "time" },
         { key: `charge_power_${n}`, label: `Window ${n} — Charge power`, type: "number", step: 100, unit: "W" },
         { key: `charger_end_soc_${n}`, label: `Window ${n} — Stop at SOC`, type: "number", step: 1, unit: "%" },
-      ]),
+        ]),
+      ],
     },
 
     dischargeSchedule: {

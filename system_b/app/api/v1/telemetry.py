@@ -5,7 +5,7 @@ Handles telemetry ingestion and retrieval.
 """
 import logging
 from datetime import datetime, timezone, timedelta
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -245,6 +245,22 @@ async def get_site_telemetry(
         device_ids=device_ids,
         limit=limit,
     )
+
+
+@router.get(
+    "/hourly/{device_id}",
+    summary="Get hourly averages",
+    description="Hourly averages of several metrics from the hourly summary, as {metric: [[time, value]]}.",
+)
+async def get_hourly_averages(
+    device_id: UUID,
+    start_time: datetime,
+    end_time: datetime,
+    metric: List[str] = Query(..., max_length=20),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, List[Tuple[datetime, float]]]:
+    """Get hourly averages of several metrics in one request."""
+    return await TelemetryRepository(session).get_hourly_averages(device_id, metric, start_time, end_time)
 
 
 @router.get(

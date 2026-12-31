@@ -37,6 +37,8 @@ export interface HomeScreenProps {
   lockedKeys: Set<string>;
   /** Set for sections whose values have not all been read yet. */
   unreadState: (keys: string[]) => UnreadState | undefined;
+  /** The goal and its plan, shown first. */
+  goalPanel?: React.ReactNode;
 }
 
 /** Extract a section's field values from the flat draft dict. */
@@ -68,6 +70,7 @@ export function HomeScreen({
   anyHubDirty,
   unreadState,
   lockedKeys,
+  goalPanel,
 }: HomeScreenProps) {
   const strategyId = profile.strategyIdFromValue
     ? profile.strategyIdFromValue(draft[strategyKey])
@@ -129,6 +132,8 @@ export function HomeScreen({
             reason={readOnlyReason || "Your role doesn't allow editing settings."}
           />
         )}
+
+        {goalPanel}
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
           {profile.homeCardIds.map((id) => {

@@ -256,3 +256,33 @@ Settings, nameplate and lifetime totals add 15 (Powdrive) or 18 (Senergy) reques
 - **API:** System A `GET /devices/{id}/setting-changes` (anyone who may see the device; names, never emails), from System B `GET /commands/device/{id}/setting-changes`. Neither asks anything of the inverter.
 - **Voltronic:** a command that got no answer and did not arrive is sent once more.
 - **Order when going live:** System B API, then System A, then the web app. The device server can go at any time.
+
+## Goals with a plan to approve (step 5, 2026-12-31)
+
+The settings page starts with three goals: **Maximise self-sufficiency** (with the switch "Save spare battery for peak hours"), **Sell as much as allowed** and **Make the battery last**. Picking one shows the plan for the rest of the day. Nothing is sent until someone who may change settings (everyone except viewers) approves it.
+
+- **Planner:** `goal_planner.py` simulates the day in quarter hours. It has no database or network access. 24 cases of the approved prototype are kept as a test (`tests/unit/services/data/goal_plans.json`).
+- **Inputs:** battery level from the live reading (not older than 10 minutes), up to 14 days of hourly averages (`GET /telemetry/hourly/{device}` on System B, one request, from `telemetry_hourly_local` because raw readings are dropped after 7 days), expected outages, battery size, sanctioned load and net metering of the site. With fewer than 3 days of history a typical day is used, and the page says so.
+- **Several inverters on a site** each get an equal share of the sanctioned load and of the site's battery and solar size.
+- **From plan to settings:** `goal_settings.py`. Charging is never set faster than before the first goal. The export limit follows the sanctioned load.
+- **Approve** uses the normal save (`update_settings`), so review, read-back, history and owner work the same. Only changed values are sent.
+- **Settings that belong together are sent together or not at all.** If one of them is locked or could not be read, the whole part is held back.
+- **Set by hand or on the inverter:** the plan leaves that part alone until someone presses "Return to automatic".
+
+| | Senergy | Powdrive | Voltronic |
+|---|---|---|---|
+| Strategy | `hybrid_work_mode` | `limit_control_function`, `solar_sell` | output priority SBU |
+| Battery kept for an outage | `grid_tied_stop_discharge_soc` (**locked**) | `prog1..6_capacity_pct` | not possible by itself |
+| Grid charging times | windows 1–3, needs `time_based_control_enable` (**locked**) | `prog1..6`, `tou_*`, `grid_charge_battery_current_a` | not possible by itself |
+| Charging speed and stop | `max_charge_power`, `capacity_of_charger_end_soc_` | `battery_max_charge_current_a` | max charging current |
+| Export limit | `maximum_feed_in_grid_power` | `max_export_power_w` | none |
+
+**Locked for now:** Senergy 8522 (0x214A) and 8524 (0x214C) come from third-party projects, not from the V4.21 document. They have `"poll": false` in the register map: read only when somebody opens a plan or that section, never in regular polling.
+
+### Going live
+1. Run the System A migration `20261231_goal01` first. It only adds the table `inverter_goals`.
+2. Deploy System B before System A (new hourly endpoint). With an older System B the plan uses a typical day.
+3. `GOAL_SEND_FAMILIES` is empty by default: plans are shown but cannot be sent. Add `powdrive` or `senergy` only after the supervised test of that family on a real inverter. Do not add `voltronic` before step 7.
+
+### Tests
+`tests/unit/services` in System A, `GoalPanel.test.ts`, and `frontend/e2e/inverter-goals.spec.ts` (run on its own, with `GOAL_SEND_FAMILIES=powdrive,senergy`).

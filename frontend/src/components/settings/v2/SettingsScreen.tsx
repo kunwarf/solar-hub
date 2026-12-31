@@ -21,13 +21,15 @@ import { History, RefreshCw } from "lucide-react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { deviceCommandsService } from "@/api";
 import { Button } from "./primitives";
+import { describeFailure } from "./describeFailure";
 import { ConfirmModal } from "./ConfirmModal";
 import { ReviewDialog } from "./ReviewDialog";
+import { GoalPanel } from "./GoalPanel";
 import { HistoryScreen } from "./screens/HistoryScreen";
 import { HomeScreen } from "./screens/HomeScreen";
 import { SettingsHub } from "./screens/SettingsHub";
 import { GroupDetailScreen } from "./screens/GroupDetailScreen";
-import { SettingsUpdateError, useDeviceSettingsV2 } from "@/hooks/useDeviceSettingsV2";
+import { useDeviceSettingsV2 } from "@/hooks/useDeviceSettingsV2";
 import { resolveProfile, strategyKeyForProfile, withAllSettings } from "./profiles";
 import type { DeviceProfile, Section, ScreenId } from "./profiles/types";
 
@@ -46,31 +48,6 @@ function sectionFieldKeys(section: Section): string[] {
     return [section.toggleField.key];
   }
   return section.fields.map((f) => f.key);
-}
-
-/** Say in plain words what happened to each setting that was not saved. */
-function describeFailure(e: unknown, profile: DeviceProfile): string {
-  if (!(e instanceof SettingsUpdateError) || Object.keys(e.results).length === 0) {
-    return e instanceof Error ? e.message : String(e);
-  }
-  const labels: Record<string, string> = {};
-  for (const section of Object.values(profile.sections)) {
-    if (section.kind === "schedule") continue;
-    for (const f of section.fields) labels[f.key] = f.label;
-  }
-  const words = {
-    rejected: "not accepted",
-    not_confirmed: "sent, but not confirmed. Refresh to check it",
-    not_written: "not sent",
-    rolled_back: "put back to the old value",
-  };
-  return Object.entries(e.results)
-    .filter(([, r]) => r.status !== "saved")
-    .map(([k, r]) => {
-      const why = r.status === "rejected" && r.error ? ` (${r.error})` : "";
-      return `${labels[k] ?? k}: ${words[r.status as keyof typeof words]}${why}`;
-    })
-    .join("\n");
 }
 
 /** Field keys used on Home (union of all homeCardIds sections' fields,
@@ -386,6 +363,15 @@ export function SettingsScreen({
           anyHubDirty={anyHubDirty}
           unreadState={unreadState}
           lockedKeys={hook.lockedKeys}
+          goalPanel={
+            <GoalPanel
+              deviceId={deviceId}
+              profile={profile}
+              hook={hook}
+              readOnly={readOnly}
+              onSaved={() => void history.refetch()}
+            />
+          }
         />
       )}
       {screen === "hub" && (

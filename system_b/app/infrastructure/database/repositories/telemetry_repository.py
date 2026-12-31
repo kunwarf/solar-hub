@@ -462,6 +462,38 @@ class TelemetryRepository:
 
         return aggregates
 
+    async def get_hourly_averages(
+        self,
+        device_id: UUID,
+        metric_names: List[str],
+        start_time: datetime,
+        end_time: datetime,
+    ) -> Dict[str, List[Tuple[datetime, float]]]:
+        """
+        Hourly averages of several metrics.
+
+        Reads the hourly summary, which is kept for a year; raw readings are
+        dropped after 7 days.
+        """
+        result = await self._session.execute(
+            text("""
+                SELECT metric_name, bucket, AVG(avg_value) AS avg_value
+                FROM telemetry_hourly_local
+                WHERE device_id = :device_id
+                  AND metric_name = ANY(:metric_names)
+                  AND bucket >= :start_time
+                  AND bucket < :end_time
+                  AND avg_value IS NOT NULL
+                GROUP BY metric_name, bucket
+                ORDER BY bucket
+            """),
+            {"device_id": device_id, "metric_names": metric_names, "start_time": start_time, "end_time": end_time},
+        )
+        averages: Dict[str, List[Tuple[datetime, float]]] = {}
+        for row in result:
+            averages.setdefault(row.metric_name, []).append((row.bucket, row.avg_value))
+        return averages
+
     async def get_site_power_aggregate(
         self,
         site_id: UUID,

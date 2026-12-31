@@ -271,6 +271,8 @@ class ModbusDeviceSimulator:
         "powdrive": {
             "inverter_type": 3,
             "battery_capacity_ah": 200,
+            "battery_soc_pct": 60, "battery_voltage_v": 52, "battery_mode_source": 1,
+            "battery_max_charge_current_a": 100,
             "battery_shutdown_capacity_pct": 20,
             "battery_restart_capacity_pct": 50,
             "battery_low_capacity_pct": 35,
@@ -285,6 +287,8 @@ class ModbusDeviceSimulator:
             "inverter_mode": 3,
             "rated_power_w": 12000,
             "hybrid_work_mode": 0,
+            "battery_soc_pct": 60, "battery_voltage_v": 52, "battery_ah_ah_": 200,
+            "capacity_of_charger_end_soc_": 100,
             "charge_start_time_1": 630, "charge_end_time_1": 800,
             "max_charge_power": 5000, "max_discharge_power": 8000,
             "maximum_feed_in_grid_power": 12000,

@@ -36,6 +36,7 @@ from .ai_models import (
     AIPromptTemplateVersionModel,
 )
 from .mqtt_integration_model import MqttIntegrationModel, MqttIntegrationDeviceModel
+from .inverter_goal_model import InverterGoalModel
 
 __all__ = [
     'Base',

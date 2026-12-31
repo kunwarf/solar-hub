@@ -570,7 +570,7 @@ class TCPModbusAdapter:
             bridgeable.update(range(int(first), int(last) + 1))
         if subset:
             for reg in self.regs:
-                if not reg.get("id") or reg.get("chunk_group"):
+                if not reg.get("id") or reg.get("chunk_group") or reg.get("poll") is False:
                     continue
                 if str(reg.get("rw", "RO")).upper() in ("WO", "Write-Only"):
                     continue
@@ -585,6 +585,9 @@ class TCPModbusAdapter:
         readable: List[Dict[str, Any]] = []
         for reg in (registers if subset else self.regs):
             if not reg.get("id"):
+                continue
+            # Map key "poll": false = read only when somebody asks for it.
+            if not subset and reg.get("poll") is False:
                 continue
             if str(reg.get("rw", "RO")).upper() in ("WO", "Write-Only"):
                 continue

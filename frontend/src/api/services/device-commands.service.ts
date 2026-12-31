@@ -79,6 +79,47 @@ export interface SettingChangesResponse {
   last_writes: Record<string, SettingLastWrite>;
 }
 
+export type GoalId = 'self' | 'sell' | 'care';
+
+export interface GoalState {
+  goal: GoalId | null;
+  save_for_peak: boolean;
+  /** Day of the suggestion period, from 1 */
+  day: number | null;
+  suggestion_days: number;
+  goals: GoalId[];
+  /** False: plans for this inverter type are suggestions only */
+  can_send: boolean;
+  /** Settings to read before asking for a plan */
+  setting_keys: string[];
+}
+
+export interface GoalFacts {
+  self_sufficiency: number;
+  bought_kwh: number;
+  unused_kwh: number;
+}
+
+export interface GoalPlan {
+  goal: GoalId;
+  goal_name: string;
+  save_for_peak: boolean;
+  planned_at: string;
+  level: 'good' | 'warn' | 'bad';
+  headline: string;
+  battery_soc: number;
+  now_lasts: string;
+  weakest_at: string | null;
+  timeline: { kind: string; start: string; end: string; title: string; text: string }[];
+  facts: GoalFacts & { without: GoalFacts };
+  why: string[];
+  notes: string[];
+  changes: { group: string; text: string; by: 'goal' | 'site'; settings: Record<string, any> }[];
+  /** Groups the goal leaves alone, because a person or the inverter set them */
+  fixed: { group: string; keys: string[]; by: 'user' | 'device' }[];
+  reason: string;
+}
+
 // ============== Schema Types ==============
 
 export interface SettingsSchemaField {
@@ -211,6 +252,47 @@ class DeviceCommandsService {
       { params: { limit, offset } }
     );
     return response.data;
+  }
+
+  async getGoal(deviceId: string): Promise<GoalState> {
+    return (await apiClient.get<GoalState>(`/devices/${deviceId}/goal`)).data;
+  }
+
+  /** Plan the rest of today for a goal; sends nothing to the inverter */
+  async previewGoal(
+    deviceId: string,
+    goal: GoalId,
+    saveForPeak: boolean,
+    settings: Record<string, any>
+  ): Promise<GoalPlan> {
+    const response = await apiClient.post<GoalPlan>(`/devices/${deviceId}/goal/preview`, {
+      goal,
+      save_for_peak: saveForPeak,
+      settings,
+    });
+    return response.data;
+  }
+
+  /** Choose the goal of a plan and send these of its changes */
+  async approveGoal(
+    deviceId: string,
+    plan: GoalPlan,
+    changes: Record<string, any>,
+    previous: Record<string, any>
+  ): Promise<UpdateSettingsResponse> {
+    const response = await apiClient.post<UpdateSettingsResponse>(`/devices/${deviceId}/goal/approve`, {
+      goal: plan.goal,
+      save_for_peak: plan.save_for_peak,
+      changes,
+      previous,
+      reason: plan.reason,
+    });
+    return response.data;
+  }
+
+  /** Let the goal decide about these settings again */
+  async releaseToGoal(deviceId: string, group: string): Promise<void> {
+    await apiClient.post(`/devices/${deviceId}/goal/release`, { group });
   }
 
   /**

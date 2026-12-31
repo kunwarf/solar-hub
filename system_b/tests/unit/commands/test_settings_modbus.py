@@ -29,7 +29,7 @@ def statuses(result):
 
 # ---- query -------------------------------------------------------------------
 
-@pytest.mark.parametrize("family,max_reads", [("powdrive", 12), ("senergy", 12)])
+@pytest.mark.parametrize("family,max_reads", [("powdrive", 12), ("senergy", 14)])
 async def test_query_all_reads_groups_and_never_touches_unmapped_addresses(family, max_reads):
     rig = Rig(family)
     result = await rig.query()
@@ -40,6 +40,13 @@ async def test_query_all_reads_groups_and_never_touches_unmapped_addresses(famil
     assert len(rig.reads) <= max_reads < len(writable)
     assert result["traffic"] == {"reads": len(rig.reads), "writes": 0}
     assert rig.writes == []
+
+
+async def test_untested_registers_are_read_on_request_but_never_polled(senergy):
+    keys = ["grid_tied_stop_discharge_soc", "time_based_control_enable"]
+    assert not {*keys} & {e["reg"]["id"] for c in senergy.adapter._build_read_plan() for e in c["registers"]}
+    result = await senergy.query(keys)
+    assert set(result["settings"]) == set(result["read_only"]) == set(keys)
 
 
 async def test_query_subset_reads_only_what_was_asked(senergy):
@@ -385,7 +392,7 @@ async def test_only_changed_registers_are_written(senergy):
     senergy.start_counting()
     result = await senergy.update({
         "capacity_of_grid_charger_end": 90,              # 8471 changes
-        "capacity_of_charger_end_soc_": 0,               # 8473 already 0
+        "capacity_of_charger_end_soc_": 100,             # 8473 already 100
         "capacity_of_discharger_end_eod_": 15,           # 8475 changes
     })
     assert result["success"], result["error"]

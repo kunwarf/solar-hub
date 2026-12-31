@@ -33,6 +33,7 @@ from .repositories.mqtt_integration_repository import (
     SQLAlchemyMqttIntegrationRepository,
     SQLAlchemyMqttIntegrationDeviceRepository,
 )
+from .repositories.inverter_goal_repository import SQLAlchemyInverterGoalRepository
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,7 @@ class SQLAlchemyUnitOfWork(UnitOfWork):
         # MQTT integrations
         self._mqtt_integrations: Optional[SQLAlchemyMqttIntegrationRepository] = None
         self._mqtt_integration_devices: Optional[SQLAlchemyMqttIntegrationDeviceRepository] = None
+        self._inverter_goals: Optional[SQLAlchemyInverterGoalRepository] = None
 
     async def __aenter__(self) -> "SQLAlchemyUnitOfWork":
         """Enter async context - create session."""
@@ -248,6 +250,15 @@ class SQLAlchemyUnitOfWork(UnitOfWork):
             self._mqtt_integration_devices = SQLAlchemyMqttIntegrationDeviceRepository(self._session)
         return self._mqtt_integration_devices
 
+    @property
+    def inverter_goals(self) -> SQLAlchemyInverterGoalRepository:
+        """Get inverter goal repository."""
+        if self._inverter_goals is None:
+            if self._session is None:
+                raise RuntimeError("Unit of work not started. Use 'async with' context.")
+            self._inverter_goals = SQLAlchemyInverterGoalRepository(self._session)
+        return self._inverter_goals
+
     async def commit(self) -> None:
         """Commit current transaction."""
         if self._session:
@@ -286,6 +297,7 @@ class SQLAlchemyUnitOfWork(UnitOfWork):
             self._provider_billing_schedules = None
             self._mqtt_integrations = None
             self._mqtt_integration_devices = None
+            self._inverter_goals = None
 
     def collect_domain_events(self) -> List[DomainEvent]:
         """

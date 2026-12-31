@@ -16,12 +16,15 @@ export function ReviewDialog({
   profile,
   changes,
   saved,
+  intro,
   onCancel,
   onConfirm,
 }: {
   profile: DeviceProfile;
   changes: Record<string, any>;
   saved: Record<string, any>;
+  /** Why these are sent, when it is not a change the person typed in. */
+  intro?: string;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
@@ -34,7 +37,7 @@ export function ReviewDialog({
             Send {keys.length} {keys.length === 1 ? "change" : "changes"} to the inverter?
           </AlertDialogTitle>
           <AlertDialogDescription>
-            Only what is listed here is sent. Each value is read back to check it.
+            {intro} Only what is listed here is sent. Each value is read back to check it.
           </AlertDialogDescription>
         </AlertDialogHeader>
         <ul className="max-h-[50vh] overflow-y-auto divide-y divide-border">

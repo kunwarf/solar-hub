@@ -341,6 +341,17 @@ class AppSettings(BaseSettings):
         description='Frontend application URL for email links'
     )
 
+    # Goals
+    goal_send_families: str = Field(
+        default='',
+        description='Inverter families whose goal plans may be sent: senergy, powdrive, voltronic. '
+                    'Add one only after its plans were tested on a real inverter.'
+    )
+
+    @property
+    def goal_families(self) -> set:
+        return {x.strip().lower() for x in self.goal_send_families.split(',') if x.strip()}
+
     # Sub-settings
     database: DatabaseSettings = Field(default_factory=DatabaseSettings)
     redis: RedisSettings = Field(default_factory=RedisSettings)

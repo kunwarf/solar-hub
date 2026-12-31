@@ -65,7 +65,11 @@ export interface UseDeviceSettingsV2Return {
   /** Write the given patch to the device.  `settings` takes the values read
    *  back from the device.  Throws SettingsUpdateError when anything was not
    *  saved. */
-  update: (patch: Record<string, any>) => Promise<void>;
+  /** `send` replaces the plain save, e.g. to approve a plan. */
+  update: (
+    patch: Record<string, any>,
+    send?: () => Promise<{ command_id: string }>,
+  ) => Promise<void>;
   /** Re-fetch every key currently in loadedKeys. */
   refresh: () => Promise<void>;
 }
@@ -146,11 +150,13 @@ export function useDeviceSettingsV2(
   );
 
   const update = useCallback(
-    async (patch: Record<string, any>) => {
+    async (patch: Record<string, any>, send?: () => Promise<{ command_id: string }>) => {
       setIsUpdating(true);
       setError(null);
       try {
-        const resp = await deviceCommandsService.updateSettings(deviceId, patch, true);
+        const resp = send
+          ? await send()
+          : await deviceCommandsService.updateSettings(deviceId, patch, true);
         const status = await deviceCommandsService.waitForCommand(
           deviceId,
           resp.command_id,
