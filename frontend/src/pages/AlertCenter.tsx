@@ -92,6 +92,8 @@ const AlertCenterPage = () => {
     };
 
     fetchAlerts();
+    const timer = setInterval(fetchAlerts, 60_000);   // the server checks every two minutes
+    return () => clearInterval(timer);
   }, []);
 
   const filteredAlerts = alerts.filter(alert => {

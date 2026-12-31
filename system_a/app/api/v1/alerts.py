@@ -32,6 +32,7 @@ from ...domain.entities.alert import (
     ComparisonOperator,
     NotificationChannel,
 )
+from ...application.services.alert_service import is_built_in
 from ...domain.entities.user import User, UserRole
 
 router = APIRouter(prefix="/alerts", tags=["Alerts"])
@@ -358,6 +359,12 @@ async def delete_alert_rule(
         )
 
     await check_org_admin(rule.organization_id, current_user, uow)
+
+    if is_built_in(rule):       # it would come back with the next check
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Built-in alerts cannot be deleted. Switch the alert off instead.",
+        )
 
     await uow.alert_rules.delete(rule_id)
     await uow.commit()

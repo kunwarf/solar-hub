@@ -10,11 +10,12 @@ import {
   type UIAlert,
   type AlertFilters,
 } from '@/api/services/alerts.service';
-import type {
-  Alert as ApiAlert,
-  AlertRule,
-  AlertsSummary,
-  PaginationParams,
+import {
+  AlertStatus,
+  type Alert as ApiAlert,
+  type AlertRule,
+  type AlertsSummary,
+  type PaginationParams,
 } from '@/api/types';
 
 export interface UseAlertsOptions {
@@ -197,7 +198,7 @@ export interface UseAlertRulesReturn {
   isLoading: boolean;
   error: string | null;
   refresh: () => Promise<void>;
-  toggleRule: (ruleId: string) => Promise<void>;
+  toggleRule: (ruleId: string, isActive: boolean) => Promise<void>;
   createRule: (rule: Omit<AlertRule, 'id' | 'created_at' | 'updated_at'>) => Promise<AlertRule>;
   updateRule: (
     ruleId: string,
@@ -209,7 +210,7 @@ export interface UseAlertRulesReturn {
 /**
  * Hook for managing alert rules
  */
-export function useAlertRules(): UseAlertRulesReturn {
+export function useAlertRules(organizationId: string): UseAlertRulesReturn {
   const [rules, setRules] = useState<AlertRule[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -219,7 +220,7 @@ export function useAlertRules(): UseAlertRulesReturn {
     try {
       setIsLoading(true);
       setError(null);
-      const data = await alertsService.getAlertRules();
+      const data = await alertsService.getAlertRules(organizationId);
       if (mountedRef.current) {
         setRules(data);
       }
@@ -232,11 +233,11 @@ export function useAlertRules(): UseAlertRulesReturn {
         setIsLoading(false);
       }
     }
-  }, []);
+  }, [organizationId]);
 
-  const toggleRule = useCallback(async (ruleId: string) => {
+  const toggleRule = useCallback(async (ruleId: string, isActive: boolean) => {
     try {
-      const updatedRule = await alertsService.toggleAlertRule(ruleId);
+      const updatedRule = await alertsService.toggleAlertRule(ruleId, isActive);
       setRules(prev =>
         prev.map(rule => (rule.id === ruleId ? updatedRule : rule))
       );
@@ -292,6 +293,30 @@ export function useAlertRules(): UseAlertRulesReturn {
     updateRule,
     deleteRule,
   };
+}
+
+/**
+ * How many alerts nobody has acknowledged yet, for the badge in the menu
+ */
+export function useActiveAlertCount(refreshInterval = 60000): number {
+  const [count, setCount] = useState(0);
+
+  useEffect(() => {
+    let mounted = true;
+    const load = () =>
+      alertsService
+        .getAlerts({ status: AlertStatus.ACTIVE }, { page: 1, page_size: 1 })
+        .then(({ total }) => mounted && setCount(total))
+        .catch(() => {});   // keep the last number
+    load();
+    const timer = setInterval(load, refreshInterval);
+    return () => {
+      mounted = false;
+      clearInterval(timer);
+    };
+  }, [refreshInterval]);
+
+  return count;
 }
 
 /**

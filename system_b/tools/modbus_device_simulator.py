@@ -270,7 +270,7 @@ class ModbusDeviceSimulator:
     FAMILY_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "powdrive": {
             "inverter_type": 3,
-            "battery_capacity_ah": 200,
+            "battery_capacity_ah": 200, "grid_voltage_v": 230,
             "battery_soc_pct": 60, "battery_voltage_v": 52, "battery_mode_source": 1,
             "battery_max_charge_current_a": 100,
             "battery_shutdown_capacity_pct": 20,

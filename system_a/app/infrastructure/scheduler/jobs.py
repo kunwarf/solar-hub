@@ -8,8 +8,11 @@ import logging
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 logger = logging.getLogger(__name__)
+
+ALERT_LOCK = 0x414C5254      # any number that no other advisory lock uses
 
 
 def register_jobs(scheduler: AsyncIOScheduler) -> None:
@@ -52,6 +55,17 @@ def register_jobs(scheduler: AsyncIOScheduler) -> None:
         replace_existing=True,
     )
 
+    # Alerts in the app
+    scheduler.add_job(
+        alert_job,
+        IntervalTrigger(minutes=2),
+        id="alerts",
+        name="Alerts in the app (every 2 min)",
+        replace_existing=True,
+        max_instances=1,
+        misfire_grace_time=30,
+    )
+
     # AI jobs: outage detection + future insight prefetch
     from .ai_jobs import register_ai_jobs
     register_ai_jobs(scheduler)
@@ -68,6 +82,26 @@ async def site_demand_job() -> None:
             await measure_all_sites(uow, get_system_b_client())
     except Exception as e:
         logger.error("Highest demand job failed: %s", e, exc_info=True)
+
+
+async def alert_job() -> None:
+    """Open and close alerts from the live values of every site."""
+    from sqlalchemy import func, select
+
+    from ...application.services.alert_service import AlertService
+    from ...infrastructure.cache.redis_cache import RedisManager
+    from ...infrastructure.cache.telemetry_cache import TelemetryCacheReader
+    from ...infrastructure.database.connection import get_unit_of_work
+
+    try:
+        async with get_unit_of_work() as uow:
+            # Every web worker runs this scheduler. The lock ends with the transaction.
+            if not await uow._session.scalar(select(func.pg_try_advisory_xact_lock(ALERT_LOCK))):
+                return
+            await AlertService(uow, TelemetryCacheReader(), await RedisManager.get_client()).check_all_sites()
+            await uow.commit()
+    except Exception as e:
+        logger.error("Alert job failed: %s", e, exc_info=True)
 
 
 async def sync_hourly_job() -> None:

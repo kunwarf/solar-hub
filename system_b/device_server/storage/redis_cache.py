@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional
 import redis.asyncio as redis
 
 from ..config import DeviceServerSettings, get_device_server_settings
+from ..telemetry.inverter_status import faults_and_warnings, grid_present
 
 logger = logging.getLogger(__name__)
 
@@ -583,10 +584,14 @@ class TelemetryCacheWriter:
             cache_data["grid"] = grid_data
 
         # Extract status info
+        # A key is left out when the device does not tell; System A then assumes nothing is wrong.
+        faults, warnings = faults_and_warnings(telemetry)
         status_data = {
-            "grid_connected": telemetry.get("grid_connected", True),
-            "faults": telemetry.get("faults", []),
-            "warnings": telemetry.get("warnings", []),
+            key: value for key, value in {
+                "grid_connected": telemetry.get("grid_connected", grid_present(telemetry)),
+                "faults": telemetry.get("faults", faults),
+                "warnings": telemetry.get("warnings", warnings),
+            }.items() if value is not None
         }
         if "working_mode" in telemetry:
             status_data["working_mode"] = telemetry["working_mode"]

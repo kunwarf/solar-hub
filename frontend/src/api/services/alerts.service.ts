@@ -165,11 +165,13 @@ class AlertsService {
   }
 
   /**
-   * Get alert rules
+   * Get the alert rules of an organization
    */
-  async getAlertRules(): Promise<AlertRule[]> {
-    const response = await apiClient.get<AlertRule[]>(API_ENDPOINTS.alerts.rules);
-    return response.data;
+  async getAlertRules(organizationId: string): Promise<AlertRule[]> {
+    const response = await apiClient.get<PaginatedResponse<AlertRule>>(API_ENDPOINTS.alerts.rules, {
+      params: { organization_id: organizationId, limit: 200 },
+    });
+    return response.data.items;
   }
 
   /**
@@ -185,9 +187,10 @@ class AlertsService {
   /**
    * Toggle alert rule enabled/disabled
    */
-  async toggleAlertRule(ruleId: string): Promise<AlertRule> {
+  async toggleAlertRule(ruleId: string, isActive: boolean): Promise<AlertRule> {
     const response = await apiClient.post<AlertRule>(
-      API_ENDPOINTS.alerts.toggleRule(ruleId)
+      API_ENDPOINTS.alerts.toggleRule(ruleId),
+      { is_active: isActive }
     );
     return response.data;
   }
@@ -210,7 +213,7 @@ class AlertsService {
     ruleId: string,
     updates: Partial<Omit<AlertRule, 'id' | 'created_at' | 'updated_at'>>
   ): Promise<AlertRule> {
-    const response = await apiClient.patch<AlertRule>(
+    const response = await apiClient.put<AlertRule>(
       API_ENDPOINTS.alerts.ruleById(ruleId),
       updates
     );
