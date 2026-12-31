@@ -28,8 +28,8 @@ def mock_scheduler():
 # Tests
 # ---------------------------------------------------------------------------
 
-def test_register_all_jobs_registers_three_jobs(mock_scheduler):
-    """register_all_jobs() should register exactly 3 jobs."""
+def test_register_all_jobs_registers_every_job(mock_scheduler):
+    """register_all_jobs() should register exactly 4 jobs."""
     with (
         patch("app.infrastructure.scheduler.billing_jobs.daily_billing_job", AsyncMock()),
         patch("app.infrastructure.scheduler.billing_jobs.cycle_settlement_check_job", AsyncMock()),
@@ -38,7 +38,7 @@ def test_register_all_jobs_registers_three_jobs(mock_scheduler):
         from scheduler.jobs.registry import register_all_jobs
         register_all_jobs(mock_scheduler, redis_url="redis://localhost/0")
 
-    assert mock_scheduler.add_job.call_count == 3
+    assert mock_scheduler.add_job.call_count == 4
 
 
 def test_daily_billing_job_registered_with_cron_trigger(mock_scheduler):
@@ -121,3 +121,13 @@ def test_all_jobs_have_replace_existing(mock_scheduler):
         assert call.kwargs.get("replace_existing") is True, (
             f"Job '{call.kwargs.get('id')}' must set replace_existing=True"
         )
+
+
+def test_site_demand_runs_every_hour(mock_scheduler):
+    """Raw readings are dropped after 7 days, so the demand is measured here too."""
+    from scheduler.jobs.registry import register_all_jobs
+    register_all_jobs(mock_scheduler, redis_url="redis://localhost/0")
+
+    job = next(c for c in mock_scheduler.add_job.call_args_list if c.kwargs.get("id") == "site_demand")
+    assert isinstance(job.args[1], CronTrigger)
+    assert str(job.args[1]) == "cron[minute='7']"

@@ -228,7 +228,7 @@ async def main(
         try:
             # Get list of sites to process
             if all_sites:
-                sites = await site_repo.list_active_sites(limit=1000)
+                sites = await site_repo.list_in_service()
                 site_ids = [site.id for site in sites]
                 logger.info(f"Processing {len(site_ids)} active sites")
             elif site_id:

@@ -77,6 +77,7 @@ async def test_get_hourly_energy_summary_maps_correctly(mock_system_b_client):
         site_id=site_id,
         start_time=start_time,
         end_time=end_time,
+        whole_hours=True,
     )
 
     # Check first data point mapping

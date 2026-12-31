@@ -218,11 +218,13 @@ class SQLAlchemyTelemetryRepository:
         start_time: datetime,
         end_time: datetime,
         device_id: Optional[UUID] = None,
+        for_billing: bool = False,
     ) -> List[TelemetryHourlySummaryModel]:
         """
         Get hourly summaries for a site within a time range.
 
-        Now queries System B directly.
+        Now queries System B directly. For billing every value is a whole hour,
+        and a failed request is raised: an empty list would become a bill of zero.
         """
         if device_id:
             logger.warning(f"Device-level filtering requested but System B only supports site-level aggregates")
@@ -235,6 +237,7 @@ class SQLAlchemyTelemetryRepository:
                 site_id=site_id,
                 start_time=start_time,
                 end_time=end_time,
+                **({"whole_hours": True} if for_billing else {}),
             )
 
             # Convert to TelemetryHourlySummaryModel objects
@@ -280,6 +283,8 @@ class SQLAlchemyTelemetryRepository:
 
         except Exception as e:
             logger.error(f"Failed to fetch hourly summaries from System B: {e}")
+            if for_billing:
+                raise
             return []
 
     # =========================================================================

@@ -723,6 +723,7 @@ class SystemBClient:
         site_id: UUID,
         start_time: datetime,
         end_time: datetime,
+        whole_hours: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         Get hourly energy aggregates from System B for billing calculations.
@@ -735,6 +736,8 @@ class SystemBClient:
             site_id: Site UUID
             start_time: Start of time range (inclusive)
             end_time: End of time range (inclusive)
+            whole_hours: One value per hour for any range. Otherwise System B
+                picks the step, from 5 minutes to a day.
 
         Returns:
             List of dicts with hourly energy data, each containing:
@@ -751,14 +754,12 @@ class SystemBClient:
             client = await self._get_client()
             url = f"/api/v1/telemetry/energy-chart/{site_id}"
 
-            # For billing, we need hourly buckets for the exact time range
             # System B's energy-chart endpoint supports period="custom" with custom time ranges
-            # Use "auto" to let System B select the best aggregate table with DELTA calculations
             params = {
                 "period": "custom",
                 "start_time": start_time.isoformat(),
                 "end_time": end_time.isoformat(),
-                "bucket_interval": "auto",
+                "bucket_interval": "hourly" if whole_hours else "auto",
             }
 
             logger.info(

@@ -671,6 +671,10 @@ class TelemetryRepository:
                 f"✓ Auto-selected {table_name} with {bucket_interval} bucket "
                 f"for range {start_time} to {end_time}"
             )
+        elif bucket_interval == "hourly":
+            # One value per hour whatever the range is: billing needs peak hours,
+            # and only this table has the increase of the energy counters.
+            table_name, bucket_interval = "telemetry_hourly_local", "1 hour"
         else:
             # Use specified interval with raw table
             table_name = "telemetry_raw"

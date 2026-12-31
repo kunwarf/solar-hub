@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import List, Optional, Dict, Any
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from ...domain.entities.net_metering import (
     BillingConfig,
@@ -47,6 +48,8 @@ from ..interfaces.unit_of_work import UnitOfWork
 from ...config import settings
 
 logger = logging.getLogger(__name__)
+
+MAX_CATCH_UP_DAYS = 62      # two billing months
 
 
 @dataclass
@@ -140,16 +143,16 @@ class BillingSchedulerService:
         This is the main entry point called by the scheduler.
 
         Args:
-            target_date: Date to compute billing for (defaults to yesterday)
-            site_ids: Optional list of specific sites (defaults to all active)
+            target_date: Only this date. By default every day that is still
+                missing, up to yesterday in the time zone of the site
+            site_ids: Optional list of specific sites (defaults to all in service)
 
         Returns:
             BulkJobResult with summary and per-site results
         """
         start_time = datetime.now(timezone.utc)
-        target_date = target_date or (date.today() - timedelta(days=1))
 
-        logger.info("Starting daily billing job for %s", target_date)
+        logger.info("Starting daily billing job for %s", target_date or "the missing days")
 
         # Get sites to process
         if site_ids:
@@ -159,25 +162,23 @@ class BillingSchedulerService:
                 if site:
                     sites.append(site)
         else:
-            sites = await self._site_repo.list_active_sites(limit=1000)
+            sites = await self._site_repo.list_in_service()
 
         results: List[DailyJobResult] = []
 
         for site in sites:
             try:
-                result = await self.compute_site_daily_snapshot(
-                    site_id=site.id,
-                    target_date=target_date,
-                )
+                async with self._nm_repo.savepoint():
+                    if target_date:
+                        result = await self.compute_site_daily_snapshot(site.id, target_date)
+                    else:
+                        result = await self._bill_missing_days(site.id)
                 results.append(result)
             except Exception as e:
-                logger.error(
-                    "Failed to process site %s for %s: %s",
-                    site.id, target_date, e, exc_info=True
-                )
+                logger.error("Failed to process site %s: %s", site.id, e, exc_info=True)
                 results.append(DailyJobResult(
                     site_id=site.id,
-                    date=target_date,
+                    date=target_date or date.today(),
                     success=False,
                     error=str(e),
                 ))
@@ -192,13 +193,34 @@ class BillingSchedulerService:
         )
 
         return BulkJobResult(
-            job_date=target_date,
+            job_date=target_date or max((r.date for r in results), default=date.today()),
             total_sites=len(results),
             successful=successful,
             failed=failed,
             site_results=results,
             duration_seconds=duration,
         )
+
+    async def _bill_missing_days(self, site_id: UUID) -> DailyJobResult:
+        """Bill a site up to yesterday, starting where the saved days end."""
+        config = await self._get_billing_config(site_id)
+        # At 00:30 in Pakistan it is still the day before on a server that runs in UTC.
+        today = datetime.now(ZoneInfo(config.tou_config.timezone if config else "UTC")).date()
+        yesterday = today - timedelta(days=1)
+        if not config:
+            return DailyJobResult(site_id, yesterday, success=False, error="No billing configuration")
+
+        latest = await self._nm_repo.get_latest_daily_snapshot(site_id)
+        if latest:
+            # Including the latest day: it may have been saved before it was over.
+            day = max(min(latest.date, yesterday), yesterday - timedelta(days=MAX_CATCH_UP_DAYS))
+        else:
+            day, _ = config.get_billing_month_bounds(yesterday)
+        while True:
+            result = await self.compute_site_daily_snapshot(site_id, day)
+            if day >= yesterday or not result.success:
+                return result
+            day += timedelta(days=1)
 
     async def compute_site_daily_snapshot(
         self,
@@ -242,6 +264,8 @@ class BillingSchedulerService:
             prev_date = target_date - timedelta(days=1)
             prev_month = await self._nm_repo.get_billing_month_by_date(site_id, prev_date)
             if prev_month and prev_month.status == BillingStatus.ACTIVE:
+                # The night it was billed, the last hours were not summed up yet.
+                await self.compute_site_daily_snapshot(site_id, prev_date)
                 finalized_month = await self._finalize_billing_month(
                     site_id, prev_month.id, config
                 )
@@ -650,10 +674,11 @@ class BillingSchedulerService:
             site_id: Site UUID
             start_date: Start date
             end_date: End date
-            timezone_str: Timezone for TOU classification (e.g., "Asia/Karachi")
+            timezone_str: Timezone of the days and of the TOU classification
         """
-        start_time = datetime.combine(start_date, datetime.min.time())
-        end_time = datetime.combine(end_date, datetime.max.time())
+        tz = ZoneInfo(timezone_str)
+        start_time = datetime.combine(start_date, datetime.min.time(), tz)
+        end_time = datetime.combine(end_date + timedelta(days=1), datetime.min.time(), tz)
 
         # Check if System B should be used (based on feature flags)
         use_system_b = settings.use_system_b_for_billing
@@ -675,7 +700,7 @@ class BillingSchedulerService:
 
                 system_b_data = [
                     HourlyEnergyData(
-                        timestamp=summary.timestamp_hour,
+                        timestamp=summary.timestamp_hour.astimezone(tz),
                         hour=self._get_hour_in_timezone(summary.timestamp_hour, timezone_str),
                         load_kwh=summary.energy_consumed_kwh or Decimal("0"),
                         solar_kwh=summary.energy_generated_kwh or Decimal("0"),
@@ -693,11 +718,12 @@ class BillingSchedulerService:
                             site_id=site_id,
                             start_time=start_time,
                             end_time=end_time,
+                            for_billing=True,
                         )
 
                         system_a_data = [
                             HourlyEnergyData(
-                                timestamp=summary.timestamp_hour,
+                                timestamp=summary.timestamp_hour.astimezone(tz),
                                 hour=self._get_hour_in_timezone(summary.timestamp_hour, timezone_str),
                                 load_kwh=summary.energy_consumed_kwh or Decimal("0"),
                                 solar_kwh=summary.energy_generated_kwh or Decimal("0"),
@@ -736,12 +762,13 @@ class BillingSchedulerService:
                 site_id=site_id,
                 start_time=start_time,
                 end_time=end_time,
+                for_billing=True,
             )
 
             hourly_data = []
             for summary in summaries:
                 hourly_data.append(HourlyEnergyData(
-                    timestamp=summary.timestamp_hour,
+                    timestamp=summary.timestamp_hour.astimezone(tz),
                     hour=self._get_hour_in_timezone(summary.timestamp_hour, timezone_str),
                     load_kwh=summary.energy_consumed_kwh or Decimal("0"),
                     solar_kwh=summary.energy_generated_kwh or Decimal("0"),

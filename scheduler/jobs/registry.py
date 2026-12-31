@@ -32,6 +32,7 @@ def register_all_jobs(scheduler: AsyncIOScheduler, redis_url: str) -> None:
         cycle_settlement_check_job,
     )
     from app.infrastructure.scheduler.ai_jobs import outage_detection_job
+    from app.infrastructure.scheduler.jobs import site_demand_job
 
     # ── Daily billing ─────────────────────────────────────────────────────────
     # Lock TTL = 23 hours. Job runs once per day, execution takes ~30 seconds.
@@ -69,7 +70,17 @@ def register_all_jobs(scheduler: AsyncIOScheduler, redis_url: str) -> None:
         misfire_grace_time=30,
     )
 
+    # ── Highest demand of each bill ───────────────────────────────────────────
+    # Raw readings are dropped after 7 days. Lock TTL is shorter than the hour between runs.
+    scheduler.add_job(
+        with_redis_lock(redis_url, "site_demand", ttl_seconds=50 * 60)(site_demand_job),
+        CronTrigger(minute=7),
+        id="site_demand",
+        name="Highest demand of each bill (hourly)",
+        replace_existing=True,
+    )
+
     logger.info(
-        "Registered %d scheduler jobs: daily_billing, cycle_settlement_check, outage_detection",
-        3,
+        "Registered %d scheduler jobs: daily_billing, cycle_settlement_check, outage_detection, site_demand",
+        4,
     )
