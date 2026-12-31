@@ -320,6 +320,7 @@ async def recalculate_billing(
     from sqlalchemy import text
     from datetime import timedelta
     import logging
+    from ...application.services.billing_config_resolver import BillingConfigResolver
     from ...application.services.billing_scheduler_service import BillingSchedulerService
     from ...infrastructure.database.repositories.net_metering_repository import SQLAlchemyNetMeteringRepository
     from ...infrastructure.database.repositories.telemetry_repository import SQLAlchemyTelemetryRepository
@@ -421,12 +422,17 @@ async def recalculate_billing(
             system_b_client = SystemBClient(base_url=settings.system_b.url)
             system_b_telemetry_repo = SystemBTelemetryRepository(system_b_client)
 
+            # The same rates as the nightly job: those of the provider, if there are any
+            resolver = BillingConfigResolver(
+                nm_repo, site_repo, uow.electricity_providers, uow.provider_billing_schedules)
+
             scheduler = BillingSchedulerService(
                 net_metering_repo=nm_repo,
                 telemetry_repo=telemetry_repo,
                 site_repo=site_repo,
                 calculator=calculator,
                 system_b_telemetry_repo=system_b_telemetry_repo,
+                config_resolver=resolver,
             )
             logger.info("Billing scheduler initialized successfully")
         except Exception as e:
@@ -443,7 +449,7 @@ async def recalculate_billing(
         from ...domain.services.timezone_utils import TimezoneUtils
 
         # Fetch billing configuration to get site timezone
-        config = await nm_repo.get_billing_config_by_site(site_id)
+        config = await resolver.resolve(site_id)
 
         # Get site timezone from billing config (falls back to UTC if not available)
         site_timezone = config.tou_config.timezone if config and config.tou_config else "Asia/Karachi"

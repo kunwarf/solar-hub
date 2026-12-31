@@ -122,3 +122,27 @@ test('A home without system details is asked for them once (phone)', async ({ pa
   await expect.poll(() => sent?.configuration.system_capacity_kw).toBe(9.99);
   expect(sent!.configuration).not.toHaveProperty('sanctioned_load_kw');
 });
+
+test('Recalculate Billing gives the same bill as the nightly job', async ({ page, request }, info) => {
+  const headers = await login(page, request);
+  // The latest day of the nightly job; today is only added by a recalculation.
+  const yesterday = new Date(Date.now() + 5 * 3600e3 - 24 * 3600e3).toISOString().slice(0, 10);   // in Pakistan
+  const bill = async () => (await (await request.get(
+    `${API}/billing/running?site_id=${SITE}&target_date=${yesterday}`, { headers })).json());
+  const nightly = await bill();
+  expect(nightly.date).toBe(yesterday);
+  // Only a real check when the provider's rates differ from the site's own.
+  const own = (await (await request.get(`${API}/billing/config/${SITE}`, { headers })).json()).prices;
+  expect(nightly.bill_peak_energy_rs).not.toBeCloseTo(nightly.net_import_peak_kwh * own.price_peak_import, 0);
+  await page.goto('/billing');
+  await page.getByText(/Skip for now/).click({ timeout: 5_000 }).catch(() => {});
+  const done = page.waitForResponse((r) => r.url().includes('/billing/recalculate') && r.request().method() === 'POST');
+  await page.getByRole('button', { name: 'Recalculate Billing' }).click();
+  expect((await (await done).json()).failed_dates).toEqual([]);
+  const again = await bill();
+  expect(again.generated_at).not.toBe(nightly.generated_at);
+  for (const key of ['bill_final_rs_to_date', 'bill_off_energy_rs', 'bill_peak_energy_rs', 'fixed_prorated_rs', 'import_peak_kwh']) {
+    expect(again[key], key).toBe(nightly[key]);
+  }
+  await page.screenshot({ path: info.outputPath('recalculated.png') });
+});
