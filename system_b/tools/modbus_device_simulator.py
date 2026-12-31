@@ -10,18 +10,33 @@ Simulates a Modbus TCP device (slave) that:
 Usage:
     python -m system_b.tools.modbus_device_simulator --server-host localhost --server-port 8502
 
+    # A real inverter family, served from its register map (run from system_b):
+    python -m tools.modbus_device_simulator --family powdrive  --server-port 8502
+    python -m tools.modbus_device_simulator --family senergy   --server-port 8502
+    python -m tools.modbus_device_simulator --family voltronic --server-port 8502
+
+    --family powdrive / senergy: holding registers come from
+    register_maps/<family>_registers.json.  Addresses that are not in the map
+    answer Modbus exception 2, read-only registers refuse writes, 32-bit values
+    occupy two registers, and Powdrive (Deye) accepts writes by FC16 only.
+    --family voltronic: a PI30MAX inverter behind the serial bridge framing
+    (QPI, QID, QPIRI, QFLAG, QPIGS, QMOD, QPIWS and the setting commands,
+    CRC checked, ACK/NAK answers).
+
     # Or as a module
     from system_b.tools.modbus_device_simulator import ModbusDeviceSimulator
     simulator = ModbusDeviceSimulator(server_host="localhost", server_port=8502)
     await simulator.run()
 """
 import asyncio
+import json
 import logging
 import random
 import signal
 import struct
 import sys
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
@@ -176,9 +191,15 @@ class ModbusDeviceSimulator:
         serial_number: Optional[str] = None,
         update_interval: float = 1.0,
         reconnect_delay: float = 5.0,
+        family: Optional[str] = None,
+        register_map_path: Optional[str] = None,
     ):
         """
         Initialize the Modbus device simulator.
+
+        With ``family`` ("powdrive" or "senergy") the holding registers are
+        built from that family's register map instead of the generic
+        REGISTER_MAPS table (see _init_family_registers).
 
         Args:
             server_host: Server hostname to connect to
@@ -223,8 +244,144 @@ class ModbusDeviceSimulator:
             "connected_at": None,
         }
 
+        # Family mode (real register map).  None = generic simulator.
+        self.family = family.lower() if family else None
+        self._family_regs: Dict[int, Dict[str, Any]] = {}   # address -> map entry
+        # Test hooks: address -> Modbus exception code for writes that touch it,
+        # and address -> value the device keeps regardless of what is written.
+        self.reject_writes: Dict[int, int] = {}
+        self.stuck_registers: Dict[int, int] = {}
+        # (function code, start address, quantity) of every request served
+        self.request_log: List[tuple] = []
+
         # Initialize registers
         self._init_registers()
+        if self.family:
+            self._init_family_registers(register_map_path)
+
+    # Values a family unit shows before anything is written: identification
+    # registers the server probes, nameplate data and a few plausible settings.
+    FAMILY_DEFAULTS: Dict[str, Dict[str, Any]] = {
+        "powdrive": {
+            "inverter_type": 3,
+            "battery_capacity_ah": 200,
+            "battery_shutdown_capacity_pct": 20,
+            "battery_restart_capacity_pct": 50,
+            "battery_low_capacity_pct": 35,
+            "tou_selling": 1,
+            "tou_weekdays": 127,
+            "prog1_time": 0, "prog2_time": 600, "prog3_time": 1000,
+            "prog4_time": 1600, "prog5_time": 2000, "prog6_time": 2300,
+            "microinverter_export_cutoff": 2, "gen_peak_shaving_enable": 2,
+            "grid_peak_shaving_enable": 2, "smartload_on_grid_always_on": 2,
+        },
+        "senergy": {
+            "inverter_mode": 3,
+            "rated_power_w": 12000,
+            "hybrid_work_mode": 0,
+            "charge_start_time_1": 630, "charge_end_time_1": 800,
+            "max_charge_power": 5000, "max_discharge_power": 8000,
+            "maximum_feed_in_grid_power": 12000,
+            "capacity_of_discharger_end_eod_": 20,
+            "modbus_address": 1,
+        },
+    }
+    FAMILY_SERIAL = {"powdrive": (3, 5), "senergy": (6672, 8)}
+    # Registers the vendor document defines but our register map does not
+    # list.  A real unit answers them (read-only here: nothing writes them).
+    # Deye: 103 empty V, 107 tempco, 110 reserved, 112-114 battery wake-up /
+    # resistance / efficiency, 131 AC-couple frequency, 132 force generator
+    # as load, 138-140 output voltage level / min solar for generator /
+    # generator grid signal, 180 reconnect time, 183 grid frequency.
+    FAMILY_UNLISTED = {
+        "powdrive": (103, 107, 110, 112, 113, 114, 131, 132, 138, 139, 140, 180, 183),
+        "senergy": (),
+    }
+    FAMILY_WORD_ORDER = {"powdrive": "little", "senergy": "big"}
+
+    def _init_family_registers(self, register_map_path: Optional[str]) -> None:
+        """Build the holding registers from a family register map."""
+        if self.family not in self.FAMILY_DEFAULTS:
+            raise ValueError(
+                f"Invalid family: {self.family}. Supported: {list(self.FAMILY_DEFAULTS)}"
+            )
+        path = Path(register_map_path) if register_map_path else (
+            Path(__file__).resolve().parent.parent.parent
+            / "register_maps" / f"{self.family}_registers.json"
+        )
+        with open(path, "r", encoding="utf-8") as f:
+            register_map = json.load(f)
+
+        self.holding_registers = {}
+        self.input_registers = {}
+        by_id: Dict[str, Dict[str, Any]] = {}
+        for reg in register_map:
+            if not reg.get("id") or (reg.get("kind") or "").lower() not in ("holding", "input"):
+                continue
+            by_id[reg["id"]] = reg
+            for i in range(max(1, int(reg.get("size", 1)))):
+                addr = int(reg["addr"]) + i
+                known = self._family_regs.get(addr)
+                # Several ids can share an address; the register is writable
+                # if any of them is.
+                if known is None or reg.get("rw") == "RW":
+                    self._family_regs[addr] = reg
+                self.holding_registers.setdefault(addr, 0)
+
+        for addr in self.FAMILY_UNLISTED[self.family]:
+            self._family_regs.setdefault(addr, {"addr": addr, "rw": "RO"})
+            self.holding_registers.setdefault(addr, 0)
+
+        for reg_id, value in self.FAMILY_DEFAULTS[self.family].items():
+            self.set_value(by_id[reg_id], value)
+
+        start, size = self.FAMILY_SERIAL[self.family]
+        text = self.serial_number.encode("ascii")[: size * 2].ljust(size * 2, b"\x00")
+        for i in range(size):
+            self.holding_registers[start + i] = (text[2 * i] << 8) | text[2 * i + 1]
+        self._registers_by_id = by_id
+        logger.info(
+            f"Family {self.family}: {len(self._family_regs)} holding registers from {path.name}"
+        )
+
+    def set_value(self, reg: Dict[str, Any], value: float) -> None:
+        """Store a decoded value in the register(s) of a map entry."""
+        addr, size = int(reg["addr"]), max(1, int(reg.get("size", 1)))
+        if reg.get("mask") is not None:
+            mask, shift = int(reg["mask"]), int(reg.get("shift", 0))
+            self.holding_registers[addr] = (
+                self.holding_registers.get(addr, 0) & ~mask & 0xFFFF
+            ) | ((int(value) << shift) & mask)
+            return
+        encoder = (reg.get("encoder") or "").lower()
+        if encoder == "hhmm_binary":
+            raw = ((int(value) // 100) << 8) | (int(value) % 100)
+        else:
+            raw = round(value / reg["scale"]) if reg.get("scale") else int(value)
+            raw += int(reg.get("offset") or 0)
+        if size == 1:
+            self.holding_registers[addr] = raw & 0xFFFF
+            return
+        hi, lo = (raw >> 16) & 0xFFFF, raw & 0xFFFF
+        words = [lo, hi] if self.FAMILY_WORD_ORDER[self.family] == "little" else [hi, lo]
+        self.holding_registers[addr], self.holding_registers[addr + 1] = words
+
+    def _family_check(self, function_code: int, start: int, quantity: int, write: bool) -> Optional[bytes]:
+        """Exception response a real family unit would give, or None if OK."""
+        addresses = range(start, start + quantity)
+        if any(a not in self._family_regs for a in addresses):
+            return self._make_exception(function_code, 0x02)   # illegal data address
+        if not write:
+            return None
+        if self.family == "powdrive" and function_code == 0x06:
+            # Deye: "only function codes 03H and 10H are open"
+            return self._make_exception(function_code, 0x01)
+        if any(self._family_regs[a].get("rw") != "RW" for a in addresses):
+            return self._make_exception(function_code, 0x02)
+        for a in addresses:
+            if a in self.reject_writes:
+                return self._make_exception(function_code, self.reject_writes[a])
+        return None
 
     def _generate_serial_number(self) -> str:
         """Generate a realistic serial number."""
@@ -376,6 +533,18 @@ class ModbusDeviceSimulator:
     def _handle_read_holding(self, pdu: bytes) -> bytes:
         """Handle Read Holding Registers (0x03)."""
         start_addr, quantity = struct.unpack(">HH", pdu[1:5])
+        self.request_log.append((0x03, start_addr, quantity))
+
+        if self.family:
+            refused = self._family_check(0x03, start_addr, quantity, write=False)
+            if refused:
+                self._stats["errors"] += 1
+                return refused
+            self._stats["read_requests"] += 1
+            return struct.pack(">BB", 0x03, quantity * 2) + b"".join(
+                struct.pack(">H", self.holding_registers[a] & 0xFFFF)
+                for a in range(start_addr, start_addr + quantity)
+            )
 
         values = []
         for addr in range(start_addr, start_addr + quantity):
@@ -434,6 +603,16 @@ class ModbusDeviceSimulator:
     def _handle_write_single(self, pdu: bytes) -> bytes:
         """Handle Write Single Register (0x06)."""
         addr, value = struct.unpack(">HH", pdu[1:5])
+        self.request_log.append((0x06, addr, 1))
+
+        if self.family:
+            refused = self._family_check(0x06, addr, 1, write=True)
+            if refused:
+                self._stats["errors"] += 1
+                return refused
+            self.holding_registers[addr] = self.stuck_registers.get(addr, value)
+            self._stats["write_requests"] += 1
+            return pdu
 
         # Store value
         old_value = self.holding_registers.get(addr, 0)
@@ -464,6 +643,19 @@ class ModbusDeviceSimulator:
             offset = 6 + i * 2
             value = struct.unpack(">H", pdu[offset:offset + 2])[0]
             values.append(value)
+        self.request_log.append((0x10, start_addr, quantity))
+
+        if self.family:
+            refused = self._family_check(0x10, start_addr, quantity, write=True)
+            if refused:
+                self._stats["errors"] += 1
+                return refused
+            for i, value in enumerate(values):
+                addr = start_addr + i
+                self.holding_registers[addr] = self.stuck_registers.get(addr, value)
+            logger.info(f"[WRITE MULTIPLE] addr={start_addr}, qty={quantity} -> {values}")
+            self._stats["write_requests"] += 1
+            return struct.pack(">BHH", 0x10, start_addr, quantity)
 
         # Store values and build log message
         register_map = self.REGISTER_MAPS[self.device_type]["holding"]
@@ -506,6 +698,18 @@ class ModbusDeviceSimulator:
             self._stats["errors"] += 1
             return self._make_exception(function_code, 0x01)  # Illegal function
 
+    def handle_frame(self, frame: bytes) -> bytes:
+        """
+        Answer one complete Modbus TCP request frame (MBAP header + PDU).
+
+        Used by the TCP loop and directly by tests, so both exercise the same
+        register memory.
+        """
+        transaction_id, _protocol_id, _length, unit_id = struct.unpack(">HHHB", frame[:7])
+        pdu = frame[7:]
+        response = self._process_request(pdu[0], pdu)
+        return struct.pack(">HHHB", transaction_id, 0, len(response) + 1, unit_id) + response
+
     async def _handle_connection(self) -> None:
         """Handle Modbus TCP communication."""
         logger.info(f"Connected to {self.server_host}:{self.server_port}")
@@ -521,7 +725,8 @@ class ModbusDeviceSimulator:
                     )
                 except asyncio.TimeoutError:
                     # No request received - just update telemetry
-                    self._update_telemetry()
+                    if not self.family:
+                        self._update_telemetry()
                     continue
 
                 if not header:
@@ -535,28 +740,14 @@ class ModbusDeviceSimulator:
 
                 # Read PDU
                 pdu = await self._reader.readexactly(length - 1)
-                function_code = pdu[0]
 
-                # Process request
-                response = self._process_request(function_code, pdu)
-
-                # Build response with MBAP header
-                resp_length = len(response) + 1
-                resp_header = struct.pack(
-                    ">HHHB",
-                    transaction_id,
-                    0,  # Protocol ID
-                    resp_length,
-                    unit_id,
-                )
-
-                # Send response
-                self._writer.write(resp_header + response)
+                # Process request and send the response frame
+                self._writer.write(self.handle_frame(header + pdu))
                 await self._writer.drain()
 
                 # Periodically update telemetry
                 now = datetime.now()
-                if (now - self._last_update).total_seconds() >= self.update_interval:
+                if not self.family and (now - self._last_update).total_seconds() >= self.update_interval:
                     self._update_telemetry()
                     self._last_update = now
 
@@ -710,6 +901,241 @@ class MultiModbusSimulator:
             await simulator.stop()
 
 
+class VoltronicDeviceSimulator:
+    """
+    Simulates a Voltronic PI30MAX inverter behind the ESP serial bridge.
+
+    Connects TO the server like a data logger and answers bridge frames
+    (1 byte type, 4 byte big-endian length, payload): a COMMAND_REQUEST (0x01)
+    carries one Voltronic command (ASCII + CRC-XMODEM + CR) and is answered
+    with a COMMAND_RESPONSE (0x02) holding the inverter's reply.
+
+    Command set and formats: "PI30MAX Communication Protocol 20210217".
+    """
+
+    MSG_COMMAND_REQUEST = 0x01
+    MSG_COMMAND_RESPONSE = 0x02
+    MSG_ERROR = 0x03
+    MSG_PING = 0x04
+    MSG_PONG = 0x05
+    MSG_HELLO = 0x06
+
+    FLAG_LETTERS = "abdkuvxyz"
+
+    def __init__(
+        self,
+        server_host: str = "localhost",
+        server_port: int = 8502,
+        serial_number: str = "96332309100452",
+        reconnect_delay: float = 5.0,
+    ):
+        self.server_host = server_host
+        self.server_port = server_port
+        self.serial_number = serial_number
+        self.reconnect_delay = reconnect_delay
+        self._running = False
+
+        # Settings, in QPIRI order where they appear there
+        self.state: Dict[str, Any] = {
+            "recharge_v": 46.0, "under_v": 42.0, "bulk_v": 56.4, "float_v": 54.0,
+            "battery_type": 2, "ac_charge_a": 30, "charge_a": 60,
+            "input_range": 0, "output_priority": 2, "charger_priority": 1,
+            "output_mode": 0, "redischarge_v": 54.0,
+        }
+        self.flags: Dict[str, bool] = {c: c in "akx" for c in self.FLAG_LETTERS}
+        self.allowed_charge_a = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120)
+        self.allowed_ac_charge_a = (2, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100)
+
+        # Test hooks
+        self.nak_commands: set = set()        # command prefixes to refuse, e.g. {"PCVV"}
+        self.silent_commands: set = set()     # command prefixes that get no answer
+        self.ignore_commands: set = set()     # ACK but keep the old value
+        self.command_log: List[str] = []
+
+    # -- framing ------------------------------------------------------------
+
+    @staticmethod
+    def crc(data: bytes) -> bytes:
+        """CRC-XMODEM with the reserved bytes 0x28, 0x0D, 0x0A incremented."""
+        crc = 0
+        for byte in data:
+            crc ^= byte << 8
+            for _ in range(8):
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+        return bytes(b + 1 if b in (0x28, 0x0D, 0x0A) else b for b in (crc >> 8, crc & 0xFF))
+
+    def _reply(self, text: str) -> bytes:
+        body = b"(" + text.encode("ascii")
+        return body + self.crc(body) + b"\r"
+
+    def handle_payload(self, payload: bytes) -> Optional[bytes]:
+        """Answer one Voltronic command frame; None = the inverter stays silent."""
+        if len(payload) < 4 or not payload.endswith(b"\r"):
+            return self._reply("NAK")
+        command, crc = payload[:-3], payload[-3:-1]
+        if self.crc(command) != crc:
+            return self._reply("NAK")
+        cmd = command.decode("ascii", errors="replace")
+        self.command_log.append(cmd)
+        if any(cmd.startswith(p) for p in self.silent_commands):
+            return None
+        if any(cmd.startswith(p) for p in self.nak_commands):
+            return self._reply("NAK")
+        try:
+            return self._reply(self._execute(cmd))
+        except (ValueError, KeyError):
+            return self._reply("NAK")
+
+    # -- inverter behaviour ---------------------------------------------------
+
+    def _qpiri(self) -> str:
+        s = self.state
+        return (
+            f"230.0 21.7 230.0 50.0 21.7 5000 5000 48.0 {s['recharge_v']:04.1f} "
+            f"{s['under_v']:04.1f} {s['bulk_v']:04.1f} {s['float_v']:04.1f} {s['battery_type']} "
+            f"{s['ac_charge_a']:02d} {s['charge_a']:03d} {s['input_range']} "
+            f"{s['output_priority']} {s['charger_priority']} 9 01 0 {s['output_mode']} "
+            f"{s['redischarge_v']:04.1f} 0 1 480 0 000"
+        )
+
+    def _execute(self, cmd: str) -> str:
+        s = self.state
+        if cmd == "QPI":
+            return "PI30"
+        if cmd == "QID":
+            return self.serial_number
+        if cmd == "QPIRI":
+            return self._qpiri()
+        if cmd == "QFLAG":
+            on = "".join(c for c in self.FLAG_LETTERS if self.flags[c])
+            off = "".join(c for c in self.FLAG_LETTERS if not self.flags[c])
+            return f"E{on}D{off}"
+        if cmd == "QPIGS":
+            return ("230.0 50.0 230.0 50.0 0460 0400 009 380 52.80 010 085 0035 "
+                    "04.0 310.0 00.00 00000 00010110 00 00 01240 010")
+        if cmd == "QMOD":
+            return "B"
+        if cmd == "QPIWS":
+            return "0" * 36
+
+        ignore = any(cmd.startswith(p) for p in self.ignore_commands)
+
+        def store(key: str, value: Any) -> str:
+            if not ignore:
+                s[key] = value
+            return "ACK"
+
+        def number(text: str, digits: int) -> int:
+            if len(text) != digits or not text.isdigit():
+                raise ValueError(text)
+            return int(text)
+
+        def volts(text: str) -> float:
+            if len(text) != 4 or text[2] != ".":
+                raise ValueError(text)
+            return float(text)
+
+        if cmd[:2] in ("PE", "PD") and len(cmd) == 3 and cmd[2] in self.flags:
+            if cmd[2] == "d":
+                raise ValueError("reserved feature")
+            if not ignore:
+                self.flags[cmd[2]] = cmd[:2] == "PE"
+            return "ACK"
+        if cmd.startswith("POPM"):
+            mode = number(cmd[4:], 2)
+            if mode > 4:
+                raise ValueError(mode)
+            return store("output_mode", mode)
+        if cmd.startswith("POP"):
+            prio = number(cmd[3:], 2)
+            if prio > 2:
+                raise ValueError(prio)
+            return store("output_priority", prio)
+        if cmd.startswith("PCP"):
+            prio = number(cmd[3:], 2)
+            if prio not in (1, 2, 3):
+                raise ValueError(prio)
+            return store("charger_priority", prio)
+        if cmd.startswith("PGR"):
+            rng = number(cmd[3:], 2)
+            if rng > 1:
+                raise ValueError(rng)
+            return store("input_range", rng)
+        if cmd.startswith("PBT"):
+            kind = number(cmd[3:], 2)
+            if kind > 9:
+                raise ValueError(kind)
+            return store("battery_type", kind)
+        if cmd.startswith("PBCV"):
+            return store("recharge_v", volts(cmd[4:]))
+        if cmd.startswith("PBDV"):
+            return store("redischarge_v", volts(cmd[4:]))
+        if cmd.startswith("PSDV"):
+            return store("under_v", volts(cmd[4:]))
+        if cmd.startswith("PCVV"):
+            return store("bulk_v", volts(cmd[4:]))
+        if cmd.startswith("PBFT"):
+            return store("float_v", volts(cmd[4:]))
+        if cmd.startswith("MNCHGC"):          # <m><nnn>
+            body = cmd[6:]
+            amps = number(body[1:], 3)
+            if not body[:1].isdigit() or amps not in self.allowed_charge_a:
+                raise ValueError(body)
+            return store("charge_a", amps)
+        if cmd.startswith("MUCHGC"):          # <m><nn>, <m><nnn> above 99 A
+            body = cmd[6:]
+            if len(body) not in (3, 4) or not body.isdigit():
+                raise ValueError(body)
+            amps = int(body[1:])
+            if amps not in self.allowed_ac_charge_a or (len(body) == 4) != (amps > 99):
+                raise ValueError(body)
+            return store("ac_charge_a", amps)
+        raise ValueError(cmd)          # unknown command -> NAK
+
+    # -- TCP loop ---------------------------------------------------------------
+
+    async def run(self) -> None:
+        """Connect to the server and answer bridge frames until stopped."""
+        self._running = True
+        logger.info(f"Starting Voltronic PI30 simulator, serial {self.serial_number}")
+        while self._running:
+            try:
+                reader, writer = await asyncio.open_connection(self.server_host, self.server_port)
+            except Exception as e:
+                logger.error(f"Connection failed: {e}; retrying in {self.reconnect_delay}s")
+                await asyncio.sleep(self.reconnect_delay)
+                continue
+            logger.info(f"Connected to {self.server_host}:{self.server_port}")
+            try:
+                # Like the ESP32 serial bridge: say who we are right away
+                hello = self.serial_number.encode("utf-8")
+                writer.write(struct.pack(">BI", self.MSG_HELLO, len(hello)) + hello)
+                await writer.drain()
+                while self._running:
+                    header = await reader.readexactly(5)
+                    msg_type, length = header[0], struct.unpack(">I", header[1:5])[0]
+                    payload = await reader.readexactly(length) if length else b""
+                    if msg_type == self.MSG_PING:
+                        writer.write(struct.pack(">BI", self.MSG_PONG, 0))
+                    elif msg_type == self.MSG_COMMAND_REQUEST:
+                        answer = self.handle_payload(payload)
+                        if answer is None:
+                            writer.write(struct.pack(">BI", self.MSG_ERROR, 7) + b"timeout")
+                        else:
+                            writer.write(struct.pack(">BI", self.MSG_COMMAND_RESPONSE, len(answer)) + answer)
+                        logger.info(f"[VOLTRONIC] {payload[:-3]!r} -> {answer!r}")
+                    await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionError):
+                logger.info("Connection closed by server")
+            finally:
+                writer.close()
+            if self._running:
+                await asyncio.sleep(self.reconnect_delay)
+
+    async def stop(self) -> None:
+        self._running = False
+
+
 async def main():
     """Main entry point for command-line usage."""
     import argparse
@@ -747,6 +1173,19 @@ async def main():
         help="Device serial number (generated if not provided)",
     )
     parser.add_argument(
+        "--family",
+        choices=["powdrive", "senergy", "voltronic"],
+        default=None,
+        help="Simulate a real inverter family (see module docstring)",
+    )
+    parser.add_argument(
+        "--register-map",
+        type=str,
+        default=None,
+        help="Register map JSON for --family powdrive/senergy "
+             "(default: register_maps/<family>_registers.json)",
+    )
+    parser.add_argument(
         "--multi",
         action="store_true",
         help="Simulate multiple devices (1 inverter, 1 battery, 1 meter)",
@@ -778,7 +1217,13 @@ async def main():
             # Windows doesn't support add_signal_handler
             signal.signal(sig, lambda s, f: signal_handler())
 
-    if args.multi:
+    if args.family == "voltronic":
+        simulator = VoltronicDeviceSimulator(
+            server_host=args.server_host,
+            server_port=args.server_port,
+            **({"serial_number": args.serial_number} if args.serial_number else {}),
+        )
+    elif args.multi:
         simulator = MultiModbusSimulator(
             server_host=args.server_host,
             server_port=args.server_port,
@@ -790,6 +1235,8 @@ async def main():
             device_type=args.device_type,
             unit_id=args.unit_id,
             serial_number=args.serial_number,
+            family=args.family,
+            register_map_path=args.register_map,
         )
 
     # Run simulator

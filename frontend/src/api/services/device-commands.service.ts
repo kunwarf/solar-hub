@@ -139,12 +139,21 @@ class DeviceCommandsService {
     pollIntervalMs: number = 1000
   ): Promise<CommandStatusResponse> {
     const startTime = Date.now();
+    let failedChecks = 0;
 
     while (Date.now() - startTime < timeoutMs) {
-      const status = await this.getCommandStatus(deviceId, commandId);
+      try {
+        const status = await this.getCommandStatus(deviceId, commandId);
+        failedChecks = 0;
 
-      if (['completed', 'failed', 'timeout'].includes(status.status)) {
-        return status;
+        if (['completed', 'failed', 'timeout'].includes(status.status)) {
+          return status;
+        }
+      } catch (e) {
+        // The command keeps running on the server, so one failed check says
+        // nothing about it.  Give up only when checks fail three times in a row.
+        failedChecks += 1;
+        if (failedChecks >= 3) throw e;
       }
 
       // Wait before polling again

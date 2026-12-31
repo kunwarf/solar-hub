@@ -81,12 +81,18 @@ POWDRIVE_SCHEMA: List[Dict[str, Any]] = [
             _field("battery_restart_capacity_pct", "Restart SOC", "number", unit="%", min_=0, max_=50, step=1),
             _field("battery_low_capacity_pct", "Low Battery Alarm SOC", "number", unit="%", min_=0, max_=50, step=1),
             _field("battery_equalization_day_cycle", "Equalization Cycle (days)", "number", unit="days", min_=1, max_=90, step=1),
-            _field("battery_equalization_time", "Equalization Duration", "number", unit="min", min_=5, max_=900, step=5),
-            _field("battery_mode_source", "Battery Mode Source", "enum", options={
-                "0": "Lead-acid", "1": "Lithium"
-            }, description="Select battery chemistry profile", destructive=True),
-            _field("lithium_battery_type", "Lithium Battery Brand", "enum", options={
-                "0": "Pylon", "1": "Wattsonic", "2": "Dyness", "3": "BYD", "4": "Other"
+            # Register 106: [0,20] in 0.5 h steps (Modbus_Deye_12_KW.docx)
+            _field("battery_equalization_time", "Equalization Duration", "number", unit="h", min_=0, max_=10, step=0.5),
+            # Register 111: what the battery thresholds are based on (not the chemistry)
+            _field("battery_mode_source", "Battery Control Basis", "enum", options={
+                "0": "Voltage", "1": "Capacity (SOC)", "2": "No battery"
+            }, description="Whether battery thresholds use voltage or state of charge", destructive=True),
+            # Register 223 (BMS protocol), labels from the Deye document
+            _field("lithium_battery_type", "Lithium Battery Protocol", "enum", options={
+                "0": "Pylon / Solax / general CAN", "1": "Tianbangda RS485 Modbus", "2": "KOK",
+                "3": "Keith", "4": "Topai", "5": "Pylon RS485", "6": "Jielisi RS485",
+                "7": "Sunwoda RS485", "8": "Xinruineng RS485", "9": "Tianbangda RS485",
+                "10": "Shenggao CAN",
             }, destructive=True),
         ],
     },
@@ -94,7 +100,9 @@ POWDRIVE_SCHEMA: List[Dict[str, Any]] = [
         "id": "charger",
         "label": "Charger",
         "fields": [
-            _field("ac_charge_battery", "AC Charge Battery", "bool", description="Allow grid to charge battery"),
+            # Register 130: the document gives no value encoding -> read-only (raw value)
+            _field("ac_charge_battery", "AC Charge Battery (raw register value)", "number", writable=False,
+                   description="Grid charging enable register. Read-only: its on/off encoding is not documented"),
             _field("grid_charge_battery_current_a", "Max Grid Charge Current", "number", unit="A", min_=0, max_=120, step=1),
             _field("grid_charging_start_voltage_v", "Grid Charge Start Voltage", "number", unit="V", min_=20.0, max_=58.0, step=0.1),
             _field("grid_charging_start_capacity_pct", "Grid Charge Start SOC", "number", unit="%", min_=0, max_=100, step=1),
@@ -111,25 +119,27 @@ POWDRIVE_SCHEMA: List[Dict[str, Any]] = [
                    description="Permitted export headroom (≤ this value is treated as zero-export)"),
             _field("tou_selling", "TOU Selling", "bool", description="Enable Time-of-Use selling to grid"),
             _field("grid_standard", "Grid Standard", "enum", options={
-                "0": "VDE0126 (DE)", "1": "AS4777 (AU)", "2": "G83 (UK)", "3": "CEI0-21 (IT)",
-                "4": "NRS097 (ZA)", "5": "VDE4105 (DE)", "6": "Custom"
-            }, destructive=True, description="Grid connection standard. Inverter may restart."),
-            _field("grid_type_setting", "Grid Phase", "enum", options={"0": "Single-phase", "1": "Split-phase", "2": "Three-phase"}),
+                "0": "General standard", "1": "UL1741 & IEEE1547", "2": "CPUC Rule 21", "3": "SRD-UL1741",
+            }, destructive=True, writable=False,
+               description="Grid connection standard. Read-only: installer setting."),
+            _field("grid_type_setting", "Grid Type", "enum", options={
+                "0": "Single-phase 220/230/240 V", "1": "Split-phase 120/240 V",
+                "2": "Three-phase 208 V (120 V per phase)", "3": "Single-phase 120 V",
+            }, writable=False, description="Read-only: installer setting."),
             _field("grid_phase_sequence", "Phase Sequence", "enum", options={"0": "ABC", "1": "ACB"}),
             _field("limit_control_function", "Export Limit Control", "enum", options={
-                "0": "Disabled", "1": "Grid CT", "2": "Inverter CT"
+                "0": "Selling enabled", "1": "Zero export to load", "2": "Zero export to CT"
             }),
-            _field("external_ct_direction", "CT Clamp Direction", "enum", options={"0": "Normal", "1": "Reversed"},
-                   description="Reverse if export/import readings are swapped"),
+            _field("external_ct_direction", "CT Clamp Direction (raw register value)", "number", writable=False,
+                   description="Read-only: the encoding of register 144 is not documented"),
         ],
     },
     {
         "id": "inverter",
         "label": "Inverter / Output",
         "fields": [
-            _field("solar_priority", "Solar Priority", "enum", options={
-                "0": "Battery First", "1": "Load First"
-            }, description="When to route solar: charge battery or power load first"),
+            _field("solar_priority", "Energy Management Mode (raw register value)", "number", writable=False,
+                   description="Register 141 bit pairs (bits 0-1: 10 battery first, 11 load first). Read-only"),
             _field("gen_peak_shaving_power_w", "Generator Peak Shaving", "number", unit="W", min_=0, max_=20000, step=100),
             _field("grid_peak_shaving_power_w", "Grid Peak Shaving", "number", unit="W", min_=0, max_=20000, step=100),
         ],
@@ -138,8 +148,11 @@ POWDRIVE_SCHEMA: List[Dict[str, Any]] = [
         "id": "generator",
         "label": "Generator",
         "fields": [
-            _field("generator_charge_enabled", "Generator Charges Battery", "bool"),
-            _field("generator_port_usage", "Generator Port Usage", "enum", options={"0": "Generator", "1": "Grid"}),
+            _field("generator_charge_enabled", "Generator Charges Battery (raw register value)", "number", writable=False,
+                   description="Read-only: the on/off encoding of register 129 is not documented"),
+            _field("generator_port_usage", "Generator Port Usage", "enum", options={
+                "0": "Generator input", "1": "Smart load output", "2": "Micro-inverter input"
+            }),
             _field("generator_max_run_time_h", "Max Run Time", "number", unit="h", min_=1, max_=24, step=1),
             _field("generator_down_time_h", "Min Off Time", "number", unit="h", min_=1, max_=24, step=1),
             _field("generator_charging_start_voltage_v", "Gen Charge Start Voltage", "number", unit="V", min_=20.0, max_=55.0, step=0.1),
@@ -172,8 +185,9 @@ POWDRIVE_SCHEMA: List[Dict[str, Any]] = [
                 for i in range(1, 7)
             ],
             *[
-                _field(f"prog{i}_charge_mode", f"Program {i} Charge Mode", "enum",
-                       options={"0": "No charge/discharge", "1": "Charge", "2": "Discharge", "3": "Grid priority"})
+                _field(f"prog{i}_charge_mode", f"Program {i} Charge Source", "enum",
+                       options={"0": "No grid or generator charging", "1": "Grid charging",
+                                "2": "Generator charging", "3": "Grid and generator charging"})
                 for i in range(1, 7)
             ],
         ],
@@ -307,6 +321,8 @@ VOLTRONIC_SCHEMA: List[Dict[str, Any]] = [
         "id": "charger",
         "label": "Charger",
         "fields": [
+            # "utility" (PCP00) is not in the PI30MAX document: shown if the
+            # inverter reports it, refused on write.
             _field("set_charger_priority", "Charger Source Priority", "enum", options={
                 "utility": "Utility First",
                 "solar": "Solar First",
@@ -327,6 +343,13 @@ VOLTRONIC_SCHEMA: List[Dict[str, Any]] = [
                 "agm": "AGM",
                 "flooded": "Flooded / Wet",
                 "user": "User-defined",
+                "pylontech": "Pylontech",
+                "shinheung": "Shinheung",
+                "weco": "Weco",
+                "soltaro": "Soltaro",
+                "bak": "BAK",
+                "lib": "Lib",
+                "lic": "Lic",
             }, destructive=True, description="Changing battery type resets voltage thresholds."),
             _field("set_bulk_voltage", "Bulk Charge Voltage", "number",
                    unit="V", min_=20.0, max_=62.0, step=0.1),
@@ -359,8 +382,8 @@ VOLTRONIC_SCHEMA: List[Dict[str, Any]] = [
             _field("enable_buzzer", "Buzzer", "bool", description="Enable/disable audible alarm"),
             _field("enable_overload_bypass", "Overload Bypass", "bool",
                    description="Pass load through directly when inverter is overloaded"),
-            _field("enable_solar_feed_to_grid", "Solar Feed-to-Grid", "bool",
-                   description="Allow excess solar to be exported to utility"),
+            _field("enable_solar_feed_to_grid", "Solar Feed-to-Grid", "bool", writable=False,
+                   description="Read-only: the PI30MAX protocol lists this flag as a reserved feature"),
             _field("enable_lcd_backlight", "LCD Backlight Always On", "bool"),
             _field("restore_factory_defaults", "Restore Factory Defaults", "bool",
                    destructive=True,

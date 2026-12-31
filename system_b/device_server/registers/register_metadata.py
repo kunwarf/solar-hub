@@ -79,10 +79,15 @@ class RegisterMetadata:
     comment: Optional[str] = None
     firmware_version: Optional[str] = None  # Minimum firmware version required
 
+    # Reason this register must not be written even though the device would
+    # accept it (register map key "locked").  Locked registers are still read
+    # and shown; writes are refused with this text.
+    locked_reason: Optional[str] = None
+
     @property
     def is_writable(self) -> bool:
         """Check if register can be written."""
-        return self.read_write in ("WO", "RW")
+        return self.read_write in ("WO", "RW") and not self.locked_reason
 
     @property
     def is_readable(self) -> bool:
@@ -94,44 +99,86 @@ class RegisterMetadata:
         """Get display label for UI."""
         return self.ui_label or self.name
 
+    def normalize_value(self, value: Any) -> tuple[Optional[Union[int, float]], Optional[str]]:
+        """
+        Turn a user-supplied value into the canonical number for this register.
+
+        Accepts what the API and the UI actually send: bools, ints, floats,
+        numeric strings ("1", "0x0001", "52.8") and, for enum registers, the
+        option label ("Enable", case-insensitive).  Enum registers return the
+        raw integer code; numeric registers return the value in user units
+        (i.e. already scaled, the same unit ``min``/``max`` are written in).
+
+        Returns:
+            Tuple of (canonical_value, error_message); exactly one is None.
+        """
+        validation = self.validation
+        enum_values = validation.enum_values or None
+        number: Optional[Union[int, float]] = None
+
+        if isinstance(value, bool):
+            number = int(value)
+        elif isinstance(value, (int, float)):
+            number = value
+        elif isinstance(value, str):
+            text = value.strip()
+            if enum_values:
+                for code, label in enum_values.items():
+                    if str(label).strip().lower() == text.lower():
+                        number = code
+                        break
+            if number is None:
+                try:
+                    number = int(text, 0)
+                except ValueError:
+                    try:
+                        number = float(text)
+                    except ValueError:
+                        number = None
+            if number is None:
+                if enum_values:
+                    return None, self._enum_error(value)
+                return None, f"Value {value!r} is not a number"
+        else:
+            return None, f"Unsupported value type {type(value).__name__}"
+
+        if isinstance(number, float):
+            if number != number or number in (float("inf"), float("-inf")):
+                return None, f"Value {value!r} is not a finite number"
+            if number.is_integer() and (enum_values or validation.scale == 1):
+                number = int(number)
+
+        if enum_values:
+            if number not in enum_values:
+                return None, self._enum_error(value)
+            return int(number), None
+
+        if validation.min_value is not None and number < validation.min_value:
+            return None, f"Value {number} below minimum {validation.min_value}"
+        if validation.max_value is not None and number > validation.max_value:
+            return None, f"Value {number} exceeds maximum {validation.max_value}"
+
+        return number, None
+
+    def _enum_error(self, value: Any) -> str:
+        options = ", ".join(
+            f"{code} ({label})" for code, label in (self.validation.enum_values or {}).items()
+        )
+        return f"Invalid value {value!r}. Must be one of: {options}"
+
     def validate_value(self, value: Any) -> tuple[bool, Optional[str]]:
         """
         Validate a value against register constraints.
 
         Args:
-            value: The value to validate.
+            value: The value to validate (see ``normalize_value`` for the
+                   accepted forms).
 
         Returns:
             Tuple of (is_valid, error_message)
         """
-        validation = self.validation
-
-        # Check data type
-        if validation.data_type:
-            if "16" in validation.data_type or "32" in validation.data_type:
-                if not isinstance(value, (int, float)):
-                    return False, f"Value must be numeric for {validation.data_type}"
-
-        # Check enum
-        if validation.enum_values:
-            if value not in validation.enum_values.keys():
-                valid_options = list(validation.enum_values.values())
-                return False, f"Invalid value. Must be one of: {', '.join(valid_options)}"
-
-        # Check range
-        if isinstance(value, (int, float)):
-            if validation.min_value is not None and value < validation.min_value:
-                return False, f"Value {value} below minimum {validation.min_value}"
-            if validation.max_value is not None and value > validation.max_value:
-                return False, f"Value {value} exceeds maximum {validation.max_value}"
-
-        # Check regex pattern (for strings)
-        if validation.regex_pattern and isinstance(value, str):
-            import re
-            if not re.match(validation.regex_pattern, value):
-                return False, f"Value does not match required pattern"
-
-        return True, None
+        _, error = self.normalize_value(value)
+        return error is None, error
 
     def scale_value(self, raw_value: Union[int, float]) -> Union[int, float]:
         """Apply scaling to raw register value."""
@@ -140,6 +187,30 @@ class RegisterMetadata:
     def unscale_value(self, scaled_value: Union[int, float]) -> int:
         """Remove scaling from value before writing to register."""
         return int(scaled_value / self.validation.scale)
+
+
+def parse_enum_values(raw_enum: Optional[Dict[Any, Any]]) -> Optional[Dict[int, str]]:
+    """
+    Convert a register map ``enum`` block to ``{int_code: label}``.
+
+    Register maps key enums by string, in decimal ("0") or hex ("0x0000").
+    Keys that are not integers are a map error and are reported, not ignored.
+    """
+    if not raw_enum:
+        return None
+    parsed: Dict[int, str] = {}
+    for key, label in raw_enum.items():
+        try:
+            parsed[int(str(key).strip(), 0)] = str(label)
+        except ValueError:
+            logger.error("Register map enum key %r is not an integer (label %r)", key, label)
+            raise
+    return parsed
+
+
+def metadata_from_definition(reg_def: Dict[str, Any]) -> "RegisterMetadata":
+    """Build RegisterMetadata for one register map entry."""
+    return RegisterMetadataRegistry()._parse_register_definition(reg_def)
 
 
 class RegisterMetadataRegistry:
@@ -216,14 +287,20 @@ class RegisterMetadataRegistry:
         # Determine group from register ID patterns
         group = self._infer_group(register_id)
 
+        locked_reason = reg_def.get("locked") or None
+
         # Determine criticality
-        criticality = self._infer_criticality(register_id, rw, group)
+        criticality = (
+            RegisterCriticality.READ_ONLY
+            if locked_reason
+            else self._infer_criticality(register_id, rw, group)
+        )
 
         # Build validation
         validation = RegisterValidation(
             min_value=reg_def.get("min"),
             max_value=reg_def.get("max"),
-            enum_values=reg_def.get("enum"),
+            enum_values=parse_enum_values(reg_def.get("enum")),
             data_type=reg_def.get("type", "U16"),
             scale=reg_def.get("scale", 1.0)
         )
@@ -244,7 +321,8 @@ class RegisterMetadataRegistry:
             description=reg_def.get("comment"),
             unit=reg_def.get("unit"),
             validation=validation,
-            comment=reg_def.get("comment")
+            comment=reg_def.get("comment"),
+            locked_reason=locked_reason,
         )
 
     def _infer_group(self, register_id: str) -> RegisterGroup:
@@ -389,6 +467,9 @@ class RegisterMetadataRegistry:
         metadata = self.get(protocol_id, register_id)
         if not metadata:
             return False, f"Register '{register_id}' not found for protocol '{protocol_id}'"
+
+        if metadata.locked_reason:
+            return False, metadata.locked_reason
 
         if not metadata.is_writable:
             return False, f"Register '{register_id}' is read-only"

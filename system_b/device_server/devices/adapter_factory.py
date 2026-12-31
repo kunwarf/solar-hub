@@ -318,6 +318,35 @@ class TCPModbusAdapter:
         length = int.from_bytes(header[4:6], "big")
         return max(0, length - 3)
 
+    async def _read_write_response(self, transaction_id: int) -> None:
+        """
+        Read and check the answer to a write request (FC06 / FC16).
+
+        A normal answer is 12 bytes, an exception answer only 9 (MBAP header,
+        function code | 0x80, exception code).  The header is read first so
+        that a refusal is reported as "Modbus exception: N" at once instead
+        of as a timeout waiting for three bytes that never come.
+
+        Raises:
+            ValueError: On transaction ID mismatch or a Modbus exception.
+        """
+        import struct
+
+        header = await self.connection.read(9, timeout=self.timeout)
+
+        resp_trans_id = struct.unpack(">H", header[:2])[0]
+        if resp_trans_id != transaction_id:
+            raise ValueError(
+                f"Transaction ID mismatch: {resp_trans_id} != {transaction_id}"
+            )
+
+        if header[7] & 0x80:
+            raise ValueError(f"Modbus exception: {header[8]}")
+
+        remaining = self._mbap_remaining(header)
+        if remaining:
+            await self.connection.read(remaining, timeout=self.timeout)
+
     async def _write_holding_u16(self, addr: int, value: int) -> None:
         """
         Write single holding register.
@@ -347,19 +376,7 @@ class TCPModbusAdapter:
             try:
                 await self.connection.write(request, timeout=self.timeout)
 
-                # Read response (should echo back)
-                response = await self.connection.read(12, timeout=self.timeout)
-
-                # Verify response
-                resp_trans_id = struct.unpack(">H", response[:2])[0]
-                if resp_trans_id != transaction_id:
-                    raise ValueError(
-                        f"Transaction ID mismatch: {resp_trans_id} != {transaction_id}"
-                    )
-
-                function_code = response[7]
-                if function_code & 0x80:
-                    raise ValueError(f"Modbus exception: {response[8]}")
+                await self._read_write_response(transaction_id)
             except Exception:
                 await self._drain_stale_bytes()
                 raise
@@ -404,18 +421,7 @@ class TCPModbusAdapter:
             try:
                 await self.connection.write(request, timeout=self.timeout)
 
-                # Read response
-                response = await self.connection.read(12, timeout=self.timeout)
-
-                resp_trans_id = struct.unpack(">H", response[:2])[0]
-                if resp_trans_id != transaction_id:
-                    raise ValueError(
-                        f"Transaction ID mismatch: {resp_trans_id} != {transaction_id}"
-                    )
-
-                function_code = response[7]
-                if function_code & 0x80:
-                    raise ValueError(f"Modbus exception: {response[8]}")
+                await self._read_write_response(transaction_id)
             except Exception:
                 await self._drain_stale_bytes()
                 raise
@@ -459,6 +465,13 @@ class TCPModbusAdapter:
                 return
             except Exception as e:
                 last_exc = e
+                if str(e).startswith("Modbus exception: "):
+                    # The inverter answered and refused the write.  Repeating
+                    # the same request cannot change that; report it now.
+                    logger.error(
+                        f"[MODBUS] Write addr={address} refused by device: {e}"
+                    )
+                    break
                 if attempt < retries:
                     logger.warning(
                         f"[MODBUS] Write addr={address} attempt {attempt + 1} failed "
@@ -505,13 +518,26 @@ class TCPModbusAdapter:
     _POLL_MAX_GAP = 0
     _POLL_MAX_CHUNK_SIZE = 60
 
-    def _build_read_plan(self) -> List[Dict[str, Any]]:
+    def _build_read_plan(
+        self,
+        registers: Optional[List[Dict[str, Any]]] = None,
+        readable_spans: Optional[List[tuple]] = None,
+    ) -> List[Dict[str, Any]]:
         """
         Group readable registers into contiguous read ranges.
 
         Called lazily on first poll and cached on the adapter instance.
         The register map doesn't change during adapter lifetime, so the
         plan is stable.
+
+        With ``registers`` (a subset of the register map, e.g. the settings
+        one command asked for) the plan covers only those.  Two requested
+        registers are then merged into one read when every address between
+        them belongs to a readable register of the map, i.e. an address the
+        normal poll reads anyway, or lies in one of ``readable_spans``
+        ((first, last) address ranges already known to be readable in one
+        request, e.g. the vetted settings chunks of a protocol).  Any other
+        address is never read, so a plan cannot cross an unreadable gap.
 
         Reduces the number of Modbus TCP round-trips per poll cycle from
         one-per-register (127+ for a Senergy inverter) to one-per-chunk
@@ -522,8 +548,28 @@ class TCPModbusAdapter:
         Returns:
             List of chunk dicts: {start, count, registers: [reg_dict, ...]}
         """
+        subset = registers is not None
+        # Addresses the poll already reads (ungrouped registers only): the
+        # only addresses a subset plan may read in addition to its own.
+        bridgeable: set = set()
+        for first, last in (readable_spans or []) if subset else []:
+            bridgeable.update(range(int(first), int(last) + 1))
+        if subset:
+            for reg in self.regs:
+                if not reg.get("id") or reg.get("chunk_group"):
+                    continue
+                if str(reg.get("rw", "RO")).upper() in ("WO", "Write-Only"):
+                    continue
+                if (reg.get("kind") or "").lower() not in ("holding", "input"):
+                    continue
+                try:
+                    start = int(reg["addr"]) + self.addr_offset
+                    bridgeable.update(range(start, start + max(1, int(reg.get("size", 1)))))
+                except (KeyError, ValueError, TypeError):
+                    continue
+
         readable: List[Dict[str, Any]] = []
-        for reg in self.regs:
+        for reg in (registers if subset else self.regs):
             if not reg.get("id"):
                 continue
             if str(reg.get("rw", "RO")).upper() in ("WO", "Write-Only"):
@@ -567,8 +613,14 @@ class TCPModbusAdapter:
             projected_end = max(current["end"], reg_end)
             projected_count = projected_end - current["start"] + 1
 
+            gap_ok = gap <= self._POLL_MAX_GAP
+            if not gap_ok and subset and current["group"] is None:
+                gap_ok = all(
+                    a in bridgeable for a in range(current["end"] + 1, reg_start)
+                )
+
             can_extend = (
-                gap <= self._POLL_MAX_GAP
+                gap_ok
                 and projected_count <= self._POLL_MAX_CHUNK_SIZE
                 and entry["group"] == current["group"]
             )
@@ -591,7 +643,8 @@ class TCPModbusAdapter:
         for chunk in plan:
             chunk["count"] = chunk["end"] - chunk["start"] + 1
 
-        logger.info(
+        logger.log(
+            logging.DEBUG if subset else logging.INFO,
             "[MODBUS] Read plan built for %s: %d chunks covering %d registers "
             "(was %d individual reads)",
             getattr(self.connection, "serial_number", None) or "?",
@@ -733,6 +786,13 @@ class TCPModbusAdapter:
             except Exception:
                 return ""
 
+        # Bit-field decode: the setting is some bits of a shared register
+        # (map keys "mask"/"shift"), e.g. Deye 146 bit0 or the 2-bit pairs of
+        # 178.  The value is those bits only.
+        mask = r.get("mask")
+        if mask is not None and size == 1 and regs:
+            return (int(regs[0]) & int(mask)) >> int(r.get("shift", 0))
+
         # Numeric decode
         if size == 1 and regs:
             val = int(regs[0])
@@ -778,6 +838,102 @@ class TCPModbusAdapter:
             val = val * scale
 
         return val
+
+    def _encode_words(
+        self,
+        r: Dict[str, Any],
+        value: Any,
+        current_words: Optional[List[int]] = None,
+    ) -> List[int]:
+        """
+        Encode a decoded value to register words: the inverse of _decode_words.
+
+        ``_decode_words(r, _encode_words(r, v)) == v`` and
+        ``_encode_words(r, _decode_words(r, words)) == words`` for every
+        writable register (bit-field registers: for the bits of the field,
+        all other bits are taken from ``current_words``).
+
+        Args:
+            r: Register map entry.
+            value: Value in the same form _decode_words returns (scaled
+                   number, decimal HHMM for time registers, field value for
+                   bit-field registers).
+            current_words: Present register words.  Required for bit-field
+                   registers (read-modify-write); ignored otherwise.
+
+        Returns:
+            ``size`` words in the device's word order.
+
+        Raises:
+            ValueError: If the value cannot be represented exactly.
+        """
+        t = (r.get("type") or "").lower()
+        size = max(1, int(r.get("size", 1)))
+        scale = r.get("scale")
+        offset = r.get("offset")
+        enc = (r.get("encoder") or "").lower()
+        name = r.get("id") or r.get("addr")
+
+        if enc == "ascii":
+            raise ValueError(f"{name}: text registers cannot be written")
+        if size > 2:
+            raise ValueError(f"{name}: {size}-word registers cannot be written")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{name}: value {value!r} is not a number")
+
+        mask = r.get("mask")
+        if mask is not None:
+            mask = int(mask)
+            shift = int(r.get("shift", 0))
+            if size != 1:
+                raise ValueError(f"{name}: bit-field registers must be one word")
+            if not current_words:
+                raise ValueError(
+                    f"{name}: bit-field write needs the current register value"
+                )
+            if int(value) != value or value < 0 or (int(value) << shift) & ~mask:
+                raise ValueError(
+                    f"{name}: value {value} does not fit bit-field mask 0x{mask:04X}"
+                )
+            return [(int(current_words[0]) & ~mask & 0xFFFF) | (int(value) << shift)]
+
+        if enc in ("hhmm_decimal", "hhmm_binary"):
+            if int(value) != value:
+                raise ValueError(f"{name}: time must be a whole HHMM number")
+            hour, minute = divmod(int(value), 100)
+            if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                raise ValueError(
+                    f"{name}: {value} is not a valid HHMM time (0000-2359)"
+                )
+            raw = int(value) if enc == "hhmm_decimal" else (hour << 8) | minute
+        else:
+            # Inverse of: actual = (raw - offset) * scale
+            exact = value / scale if scale else value
+            if offset is not None:
+                exact = exact + offset
+            raw = round(exact)
+            if abs(exact - raw) > 1e-6:
+                raise ValueError(
+                    f"{name}: {value} is not a multiple of the register "
+                    f"resolution {scale}"
+                )
+
+        if size == 1:
+            low, high = (-0x8000, 0x7FFF) if "s16" in t else (0, 0xFFFF)
+            if not low <= raw <= high:
+                raise ValueError(f"{name}: raw value {raw} out of range [{low}, {high}]")
+            return [raw & 0xFFFF]
+
+        low, high = (-0x80000000, 0x7FFFFFFF) if "s32" in t else (0, 0xFFFFFFFF)
+        if not low <= raw <= high:
+            raise ValueError(f"{name}: raw value {raw} out of range [{low}, {high}]")
+        raw &= 0xFFFFFFFF
+        hi, lo = (raw >> 16) & 0xFFFF, raw & 0xFFFF
+        little_endian = (
+            self.protocol is not None
+            and self.protocol.telemetry.u32_word_order == "little_endian"
+        )
+        return [lo, hi] if little_endian else [hi, lo]
 
 
 class TCPCommandAdapter:
@@ -1117,14 +1273,26 @@ class TCPCommandAdapter:
 
         params = params or {}
 
+        # Settings page: read all settings / change several with verification.
+        if command_type == "query_settings":
+            return await self._voltronic_query_settings(params)
+        if command_type == "update_settings":
+            return await self._voltronic_update_settings(params)
+
         cmd_def = VOLTRONIC_COMMANDS.get(command_type)
         if not cmd_def:
-            available = list(VOLTRONIC_COMMANDS.keys())
+            available = ["query_settings", "update_settings"] + list(VOLTRONIC_COMMANDS.keys())
             return {
                 "success": False,
                 "command": command_type,
                 "error": f"Unknown Voltronic command '{command_type}'. "
                          f"Available: {available}",
+            }
+        if cmd_def.get("locked"):
+            return {
+                "success": False,
+                "command": command_type,
+                "error": cmd_def["locked"],
             }
 
         # Resolve named string values to their integer codes
@@ -1169,6 +1337,17 @@ class TCPCommandAdapter:
                     "error": f"{canonical_param} {raw_value} exceeds maximum {max_v}",
                 }
 
+        # Template placeholders the caller may omit (parallel machine number)
+        for name, default in (cmd_def.get("defaults") or {}).items():
+            given = resolved_params.get(name, default)
+            if isinstance(given, bool) or not isinstance(given, int) or not 0 <= given <= 9:
+                return {
+                    "success": False,
+                    "command": command_type,
+                    "error": f"{name} must be a whole number from 0 to 9, got {given!r}",
+                }
+            resolved_params[name] = given
+
         # Build the command string from template
         try:
             cmd_str = cmd_def["cmd_template"].format(**resolved_params)
@@ -1207,6 +1386,282 @@ class TCPCommandAdapter:
                 "command": cmd_str,
                 "error": reason,
             }
+
+    # ------------------------------------------------------------------
+    # Voltronic settings (query_settings / update_settings)
+    # ------------------------------------------------------------------
+
+    async def _voltronic_read_settings(
+        self,
+        keys: List[str],
+    ) -> tuple[Dict[str, Any], Dict[str, str]]:
+        """
+        Read the current value of the given setting ids from the inverter.
+
+        One QPIRI covers every non-flag setting; one QFLAG is added only when
+        a flag setting (buzzer, overload bypass, ...) is among ``keys``.
+
+        Returns:
+            (values, errors): ``values`` maps setting id to its decoded value,
+            ``errors`` maps each id that could not be read to the reason.
+
+        Raises:
+            RuntimeError: If the device family is not supported.
+        """
+        from ..commands.command_definitions import (
+            VOLTRONIC_COMMANDS,
+            decode_voltronic_setting,
+        )
+
+        if self._voltronic_pid is None:
+            self._voltronic_pid = await self._voltronic_detect_protocol() or "PI30"
+        pid = self._voltronic_pid
+        if pid != "PI30":
+            raise RuntimeError(
+                f"Settings are implemented for the PI30/PI30MAX command set only; "
+                f"this inverter reports {pid}"
+            )
+
+        values: Dict[str, Any] = {}
+        errors: Dict[str, str] = {}
+
+        qpiri_keys = [k for k in keys if "qpiri_field" in VOLTRONIC_COMMANDS[k]]
+        flag_keys = [k for k in keys if "qflag" in VOLTRONIC_COMMANDS[k]]
+
+        if qpiri_keys:
+            fields = await self._poll_voltronic_settings(pid)
+            for key in qpiri_keys:
+                field = VOLTRONIC_COMMANDS[key]["qpiri_field"]
+                if not fields:
+                    errors[key] = "No answer to QPIRI"
+                elif field not in fields:
+                    errors[key] = f"QPIRI answer has no field '{field}'"
+                else:
+                    values[key] = decode_voltronic_setting(key, fields[field])
+
+        if flag_keys:
+            raw = await self.send_command_bytes(_build_voltronic_cmd("QFLAG"))
+            data = _strip_voltronic_frame(raw) if raw else None
+            flags = _parse_voltronic_flags(data) if data else {}
+            for key in flag_keys:
+                letter = VOLTRONIC_COMMANDS[key]["qflag"]
+                if not flags:
+                    errors[key] = "No answer to QFLAG"
+                elif letter not in flags:
+                    errors[key] = f"QFLAG answer has no flag '{letter}'"
+                else:
+                    values[key] = decode_voltronic_setting(key, flags[letter])
+
+        return values, errors
+
+    async def _voltronic_query_settings(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        query_settings for a Voltronic inverter.
+
+        params: optional ``setting_keys`` (list of setting ids) to limit the read.
+        """
+        from ..commands.command_definitions import (
+            VOLTRONIC_COMMANDS,
+            get_voltronic_setting_keys,
+        )
+
+        all_keys = get_voltronic_setting_keys()
+        requested = params.get("setting_keys") or None
+        errors: Dict[str, str] = {}
+        if requested:
+            keys = [k for k in all_keys if k in set(requested)]
+            for k in requested:
+                if k not in all_keys:
+                    errors[k] = f"Unknown setting '{k}'"
+        else:
+            keys = all_keys
+
+        try:
+            values, read_errors = await self._voltronic_read_settings(keys)
+        except RuntimeError as e:
+            return {"success": False, "command": "query_settings", "error": str(e)}
+        errors.update(read_errors)
+
+        result: Dict[str, Any] = {
+            "success": bool(values),
+            "command": "query_settings",
+            "settings": values,
+            "read_only": {
+                k: VOLTRONIC_COMMANDS[k]["locked"]
+                for k in keys if VOLTRONIC_COMMANDS[k].get("locked")
+            },
+            "errors": errors,
+        }
+        if not values:
+            result["error"] = (
+                "No setting could be read (inverter did not answer QPIRI/QFLAG)"
+                if keys else "None of the requested settings exist"
+            )
+        return result
+
+    async def _voltronic_update_settings(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        update_settings for a Voltronic inverter.
+
+        Validates every entry first (nothing is sent if one is invalid), reads
+        the current values (QPIRI, plus QFLAG when a flag is involved), sends
+        one command per value that actually changes, checks ACK/NAK, then
+        reads once more to verify.  A value the inverter refused or did not
+        keep causes the values this call changed to be sent back.
+
+        Returns the same per-setting ``results`` as the Modbus path:
+        status saved / rejected / not_confirmed / not_written / rolled_back.
+        """
+        from ..commands.command_definitions import (
+            VOLTRONIC_COMMANDS,
+            resolve_voltronic_setting,
+        )
+
+        requested = params.get("settings") or {}
+        results: Dict[str, Dict[str, Any]] = {}
+
+        def finish(error: Optional[str] = None) -> Dict[str, Any]:
+            failed = [k for k, r in results.items() if r["status"] != "saved"]
+            if failed and not error:
+                error = "; ".join(
+                    f"{k}: {results[k].get('error') or results[k]['status']}" for k in failed
+                )
+            return {
+                "success": not failed and not error,
+                "command": "update_settings",
+                "settings": {k: r["value"] for k, r in results.items() if r["status"] == "saved"},
+                "results": results,
+                "error": error,
+            }
+
+        if not isinstance(requested, dict):
+            return finish("settings must be an object of {setting id: value}")
+        if not requested:
+            return finish()
+
+        # 1. Validate everything before touching the inverter.
+        resolved: Dict[str, Dict[str, Any]] = {}
+        for key, value in requested.items():
+            item, error = resolve_voltronic_setting(key, value)
+            results[key] = {"status": "rejected", "requested": value, "value": None,
+                            "previous": None, "changed": False, "error": error}
+            if item:
+                resolved[key] = item
+        # Two ids that drive the same value must agree.
+        by_field: Dict[str, str] = {}
+        for key, item in resolved.items():
+            field = VOLTRONIC_COMMANDS[key].get("qpiri_field") or VOLTRONIC_COMMANDS[key]["qflag"]
+            other = by_field.setdefault(field, key)
+            if other != key and resolved[other]["value"] != item["value"]:
+                for k in (key, other):
+                    results[k]["error"] = (
+                        f"Conflicts with '{other if k == key else key}': both set the same inverter value"
+                    )
+        invalid = [k for k, r in results.items() if r["error"]]
+        if invalid:
+            for key, r in results.items():
+                if not r["error"]:
+                    r["status"] = "not_written"
+                    r["error"] = "Not sent: other settings in this request were rejected"
+            return finish(
+                "Nothing was changed. " + "; ".join(f"{k}: {results[k]['error']}" for k in invalid)
+            )
+
+        # 2. Current values.
+        try:
+            current, read_errors = await self._voltronic_read_settings(list(resolved))
+        except RuntimeError as e:
+            for r in results.values():
+                r.update(status="not_written", error=str(e))
+            return finish(f"Nothing was changed. {e}")
+        if read_errors:
+            for key, r in results.items():
+                r.update(status="not_written",
+                         error=read_errors.get(key) or "Not sent: current values could not be read")
+            return finish(
+                "Nothing was changed: current values could not be read ("
+                + "; ".join(f"{k}: {e}" for k, e in read_errors.items()) + ")"
+            )
+
+        def same(a: Any, b: Any) -> bool:
+            if isinstance(a, float) or isinstance(b, float):
+                try:
+                    return abs(float(a) - float(b)) < 0.05
+                except (TypeError, ValueError):
+                    return False
+            return a == b
+
+        # 3. Send only what changes.
+        sent: List[str] = []          # ACKed
+        unknown: List[str] = []       # sent, no answer
+        stop_reason: Optional[str] = None
+        for key, item in resolved.items():
+            r = results[key]
+            r.update(requested=item["value"], previous=current[key], value=current[key], error=None)
+            if same(current[key], item["value"]):
+                r["status"] = "saved"
+                continue
+            if stop_reason:
+                r.update(status="not_written", error=f"Not sent: {stop_reason}")
+                continue
+            r["changed"] = True
+            outcome = await self.execute_voltronic_command(item["command_type"], item["params"])
+            r["command"] = outcome.get("command")
+            if outcome["success"]:
+                sent.append(key)
+            elif outcome.get("error") == "no response":
+                unknown.append(key)
+                r["error"] = "Inverter did not answer the command"
+                stop_reason = f"'{key}' got no answer from the inverter"
+            else:
+                r.update(status="rejected",
+                         error=f"Inverter refused {outcome.get('command')}: {outcome.get('error')}")
+                stop_reason = f"'{key}' was refused by the inverter"
+
+        # 4. One read to verify what was sent.
+        touched = sent + unknown
+        if touched:
+            try:
+                after, verify_errors = await self._voltronic_read_settings(touched)
+            except RuntimeError as e:  # family cannot change mid-command
+                after, verify_errors = {}, {k: str(e) for k in touched}
+            for key in touched:
+                r = results[key]
+                if key in verify_errors or key not in after:
+                    r.update(status="not_confirmed", value=None,
+                             error=(r.get("error") or "Command acknowledged")
+                             + f", but the read-back failed ({verify_errors.get(key, 'no value')})")
+                    continue
+                r["value"] = after[key]
+                if same(after[key], resolved[key]["value"]):
+                    r.update(status="saved", error=None)
+                else:
+                    r.update(status="rejected",
+                             error=(r.get("error") or "Inverter acknowledged the command")
+                             + f", but the value read back is {after[key]!r}")
+
+        # 5. Atomic intent: if anything was refused, put back what this call changed.
+        if any(r["status"] == "rejected" for r in results.values()):
+            for key in touched:
+                r = results[key]
+                if r["status"] != "saved":
+                    continue
+                item, error = resolve_voltronic_setting(key, r["previous"])
+                outcome = (
+                    await self.execute_voltronic_command(item["command_type"], item["params"])
+                    if item else {"success": False, "error": error}
+                )
+                if outcome["success"]:
+                    r.update(status="rolled_back", value=r["previous"],
+                             error="Restored to the previous value because another setting was refused")
+                else:
+                    r["error"] = (
+                        "Saved, but restoring the previous value failed after another "
+                        f"setting was refused: {outcome.get('error')}"
+                    )
+                    r["rollback_failed"] = True
+
+        return finish()
 
     async def poll(self) -> Dict[str, Any]:
         """
@@ -2434,31 +2889,42 @@ _PI17_SEC_GS_FIELDS = [
 ]
 
 
-# QPIRI — Rated / settings information (PI30 family, 20 space-separated fields)
+# QPIRI — Rated / settings information (PI30 / PI30MAX family).
 # Polled at low frequency (every 30th poll ~= every 5 min at 10s interval).
-# Tells us: configured output voltage/frequency, battery type, charging limits,
-# source priority, machine type, topology, etc.
+# Field order follows "PI30MAX Communication Protocol 20210217" section 2.7:
+#   (BBB.B CC.C DDD.D EE.E FF.F HHHH IIII JJ.J KK.K JJ.J KK.K LL.L O PP QQ0
+#    O P Q R SS T U VV.V W X YYY Z CCC
+# i.e. grid rating voltage and current come BEFORE the AC output ratings.
+# Units that send fewer fields simply stop early (see _parse_voltronic_fields).
 _PI30_QPIRI_FIELDS = [
-    ("rated_output_voltage_v",      float),     # BBB.B
-    ("rated_output_frequency_hz",   float),     # CC.C
-    ("rated_ac_output_current_a",   float),     # DD.D
-    ("rated_ac_apparent_va",        int),       # EEEE
-    ("rated_ac_active_w",           int),       # FFFF
-    ("battery_nominal_voltage_v",   float),     # GGG.G
-    ("battery_recharge_voltage_v",  float),     # HHH.H
-    ("battery_under_voltage_v",     float),     # III.I
-    ("battery_bulk_voltage_v",      float),     # JJJ.J
-    ("battery_float_voltage_v",     float),     # KKK.K
-    ("battery_type_code",           int),       # LLL (0=AGM,1=Flooded,2=User,3=Pylon,5=Weco)
-    ("ac_charging_current_a",       int),       # MMM
-    ("charging_current_a",          int),       # NNN (total max charging current)
+    ("grid_rating_voltage_v",       float),     # BBB.B
+    ("grid_rating_current_a",       float),     # CC.C
+    ("rated_output_voltage_v",      float),     # DDD.D
+    ("rated_output_frequency_hz",   float),     # EE.E
+    ("rated_ac_output_current_a",   float),     # FF.F
+    ("rated_ac_apparent_va",        int),       # HHHH
+    ("rated_ac_active_w",           int),       # IIII
+    ("battery_nominal_voltage_v",   float),     # JJ.J
+    ("battery_recharge_voltage_v",  float),     # KK.K
+    ("battery_under_voltage_v",     float),     # JJ.J
+    ("battery_bulk_voltage_v",      float),     # KK.K
+    ("battery_float_voltage_v",     float),     # LL.L
+    ("battery_type_code",           int),       # O   (0=AGM,1=Flooded,2=User,3=Pylon,5=Weco,...)
+    ("ac_charging_current_a",       int),       # PP  (PPP above 99 A)
+    ("charging_current_a",          int),       # QQ0 (total max charging current)
     ("input_voltage_range",         int),       # O   (0=Appliance,1=UPS)
     ("output_source_priority",      int),       # P   (0=Utility,1=Solar,2=SBU)
-    ("charger_source_priority",     int),       # Q   (0=Utility,1=Solar,2=Solar+Utility,3=Solar only)
-    ("parallel_max_num",            int),       # RR
+    ("charger_source_priority",     int),       # Q   (1=Solar,2=Solar+Utility,3=Solar only)
+    ("parallel_max_num",            int),       # R
     ("machine_type_code",           str),       # SS  (00=Grid-tie,01=Off-grid,10=Hybrid)
     ("topology_code",               int),       # T   (0=Transformerless,1=Transformer)
-    ("output_mode_code",            int),       # UU  (00=single,01=parallel,02-04=phase)
+    ("output_mode_code",            int),       # U   (00=single,01=parallel,02-04=phase)
+    ("battery_redischarge_voltage_v", float),   # VV.V
+    ("pv_ok_condition",             int),       # W
+    ("pv_power_balance",            int),       # X
+    ("max_cv_charging_time_min",    int),       # YYY (48 V models)
+    ("operation_logic",             int),       # Z   (48 V models)
+    ("max_discharging_current_a",   int),       # CCC (48 V models)
 ]
 
 # QPIRI — PI18 Axpert MAX (20 space-separated fields, same semantics as PI30)
@@ -2516,6 +2982,24 @@ _BATTERY_TYPES = {0: "AGM", 1: "Flooded", 2: "User", 3: "Pylontech",
 _OUTPUT_PRIORITY = {0: "utility_first", 1: "solar_first", 2: "sbu"}
 _CHARGER_PRIORITY = {0: "utility_first", 1: "solar_first",
                      2: "solar_and_utility", 3: "solar_only"}
+
+
+def _parse_voltronic_flags(data: str) -> Dict[str, bool]:
+    """
+    Parse a QFLAG answer ("EakxyDbjuvz") into {flag letter: enabled}.
+
+    Letters after 'E' are enabled, letters after 'D' are disabled.
+    """
+    flags: Dict[str, bool] = {}
+    state: Optional[bool] = None
+    for ch in data.strip():
+        if ch == "E":
+            state = True
+        elif ch == "D":
+            state = False
+        elif state is not None and ch.isalpha() and ch.islower():
+            flags[ch] = state
+    return flags
 
 
 def _parse_voltronic_fields(

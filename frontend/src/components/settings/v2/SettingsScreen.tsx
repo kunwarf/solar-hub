@@ -22,7 +22,7 @@ import { ConfirmModal } from "./ConfirmModal";
 import { HomeScreen } from "./screens/HomeScreen";
 import { SettingsHub } from "./screens/SettingsHub";
 import { GroupDetailScreen } from "./screens/GroupDetailScreen";
-import { useDeviceSettingsV2 } from "@/hooks/useDeviceSettingsV2";
+import { SettingsUpdateError, useDeviceSettingsV2 } from "@/hooks/useDeviceSettingsV2";
 import { resolveProfile } from "./profiles";
 import type { DeviceProfile, Section, ScreenId } from "./profiles/types";
 
@@ -41,6 +41,31 @@ function sectionFieldKeys(section: Section): string[] {
     return [section.toggleField.key];
   }
   return section.fields.map((f) => f.key);
+}
+
+/** Say in plain words what happened to each setting that was not saved. */
+function describeFailure(e: unknown, profile: DeviceProfile): string {
+  if (!(e instanceof SettingsUpdateError) || Object.keys(e.results).length === 0) {
+    return e instanceof Error ? e.message : String(e);
+  }
+  const labels: Record<string, string> = {};
+  for (const section of Object.values(profile.sections)) {
+    if (section.kind === "schedule") continue;
+    for (const f of section.fields) labels[f.key] = f.label;
+  }
+  const words = {
+    rejected: "not accepted",
+    not_confirmed: "sent, but not confirmed. Refresh to check it",
+    not_written: "not sent",
+    rolled_back: "put back to the old value",
+  };
+  return Object.entries(e.results)
+    .filter(([, r]) => r.status !== "saved")
+    .map(([k, r]) => {
+      const why = r.status === "rejected" && r.error ? ` (${r.error})` : "";
+      return `${labels[k] ?? k}: ${words[r.status as keyof typeof words]}${why}`;
+    })
+    .join("\n");
 }
 
 /** Field keys used on Home (union of all homeCardIds sections' fields,
@@ -209,8 +234,8 @@ export function SettingsScreen({
           return next;
         });
         // Undo toast — 10s to reverse the write
-        toast.success("Applied", {
-          description: "Reverting is possible for the next 10 seconds.",
+        toast.success("Saved and checked on the inverter", {
+          description: "You can undo this for the next 10 seconds.",
           duration: 10_000,
           action: {
             label: "Undo",
@@ -219,17 +244,20 @@ export function SettingsScreen({
                 await update(preApply);
                 toast.info("Reverted to previous values");
               } catch (e) {
-                toast.error(
-                  `Undo failed: ${e instanceof Error ? e.message : String(e)}`,
-                );
+                toast.error("Undo was not fully saved", {
+                  description: (
+                    <span className="whitespace-pre-line">{describeFailure(e, profile)}</span>
+                  ),
+                });
               }
             },
           },
         });
       } catch (e) {
-        toast.error(
-          `Apply failed: ${e instanceof Error ? e.message : String(e)}`,
-        );
+        toast.error("Not everything was saved", {
+          description: <span className="whitespace-pre-line">{describeFailure(e, profile)}</span>,
+          duration: 15_000,
+        });
       } finally {
         setPending((p) => ({ ...p, [sectionId]: null }));
       }
@@ -292,9 +320,18 @@ export function SettingsScreen({
     );
   }
 
+  const unreadState = (keys: string[]) =>
+    // The draft follows `settings` one render later, so wait for both.
+    keys.every((k) => settings[k] !== undefined && draft[k] !== undefined)
+      ? undefined
+      : {
+          loading: keys.some((k) => hook.inFlightKeys.has(k) || !hook.triedKeys.has(k)),
+          onRetry: () => void fetch(keys),
+        };
+
   const syncedLabel = lastSyncedAt
     ? new Date(lastSyncedAt).toLocaleTimeString()
-    : "Not yet synced";
+    : null;
 
   const header = (
     <div className="flex items-center gap-1.5 shrink-0">
@@ -328,6 +365,8 @@ export function SettingsScreen({
           readOnly={readOnly}
           readOnlyReason={readOnlyReason}
           anyHubDirty={anyHubDirty}
+          unreadState={unreadState}
+          lockedKeys={hook.lockedKeys}
         />
       )}
       {screen === "hub" && (
@@ -354,6 +393,14 @@ export function SettingsScreen({
             requestConfirm={requestConfirm}
             onBack={() => setScreen("hub")}
             readOnly={readOnly}
+            lockedKeys={hook.lockedKeys}
+            unread={
+              // Show the section as soon as any of it was read; a field the
+              // inverter did not answer for says so on its own row.
+              sectionFieldKeys(profile.sections[screen]).some((k) => settings[k] !== undefined)
+                ? undefined
+                : unreadState(sectionFieldKeys(profile.sections[screen]))
+            }
           />
         )}
       {confirming && (

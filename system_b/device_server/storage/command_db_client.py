@@ -12,7 +12,7 @@ from sqlalchemy.future import select
 from sqlalchemy import update, Column, String, Integer, DateTime, JSON, Text
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import declarative_base
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 
 from ..config import DeviceRegistryDBSettings
@@ -45,6 +45,7 @@ class CommandModel(Base):
     priority = Column(Integer, default=5)
     created_at = Column(DateTime(timezone=True), nullable=False)
     expires_at = Column(DateTime(timezone=True))
+    completed_at = Column(DateTime(timezone=True))
     result = Column(JSON)  # Note: column is 'result', not 'result_data'
     error_message = Column(Text)
 
@@ -186,6 +187,7 @@ class CommandDatabaseClient:
                     .where(CommandModel.id == command_id)
                     .values(
                         status=CommandStatus.COMPLETED.value,
+                        completed_at=datetime.now(timezone.utc),
                         result=result_data,  # Column name is 'result'
                     )
                 )
@@ -195,13 +197,20 @@ class CommandDatabaseClient:
         except Exception as e:
             logger.error(f"[COMMAND_DB] Error marking command {command_id} as completed: {e}", exc_info=True)
 
-    async def mark_failed(self, command_id: UUID, error_message: str) -> None:
+    async def mark_failed(
+        self,
+        command_id: UUID,
+        error_message: str,
+        result_data: Optional[Dict[str, Any]] = None,
+    ) -> None:
         """
         Mark command as failed.
 
         Args:
             command_id: Command UUID.
             error_message: Error message.
+            result_data: Optional executor result (kept so the caller can see
+                         which settings were rejected and why).
         """
         if not self.session_factory:
             logger.error("[COMMAND_DB] Cannot mark command as failed: not connected")
@@ -214,7 +223,9 @@ class CommandDatabaseClient:
                     .where(CommandModel.id == command_id)
                     .values(
                         status=CommandStatus.FAILED.value,
+                        completed_at=datetime.now(timezone.utc),
                         error_message=error_message,
+                        **({"result": result_data} if result_data is not None else {}),
                     )
                 )
                 await session.commit()
@@ -236,8 +247,6 @@ class CommandDatabaseClient:
 
         try:
             async with self.session_factory() as session:
-                from datetime import datetime, timezone
-
                 # Expire commands that are past their expiration time
                 result = await session.execute(
                     update(CommandModel)

@@ -50,12 +50,14 @@ export const powdriveProfile: DeviceProfile = {
   sourceNote: "Grounded in POWDRIVE_SCHEMA + powdrive_registers.json + Sunsynk V1.18 protocol",
 
   strategies: [
-    { id: "0", label: "Battery First", icon: BatteryCharging, blurb: "Charge battery before covering load or exporting" },
-    { id: "1", label: "Load First", icon: Sun, blurb: "Cover home load directly from solar first" },
+    { id: "2", label: "Battery First", icon: BatteryCharging, blurb: "Charge battery before covering load or exporting" },
+    { id: "3", label: "Load First", icon: Sun, blurb: "Cover home load directly from solar first" },
   ],
+  // Register 141, bits 0-1: 2 = battery first, 3 = load first.
+  strategyIdFromValue: (raw) => String(Number(raw) & 3),
   strategyPreview: {
-    "0": "Solar power charges your battery first; only once it's satisfied does the system cover home load or export.",
-    "1": "Solar power covers your home's load first; the battery only charges from whatever is left over.",
+    "2": "Solar power charges your battery first; only once it's satisfied does the system cover home load or export.",
+    "3": "Solar power covers your home's load first; the battery only charges from whatever is left over.",
   },
 
   sections: {
@@ -94,9 +96,8 @@ export const powdriveProfile: DeviceProfile = {
       kind: "slider",
       icon: createElement(PlugZap, { className: "w-5 h-5" }),
       title: "Grid charging",
-      description: "Allow grid electricity to charge your battery",
+      description: "How grid electricity charges your battery",
       fields: [
-        { key: "ac_charge_battery", type: "toggle", label: "AC (grid) charge enabled" },
         {
           key: "grid_charge_battery_current_a",
           label: "Max charging current",
@@ -116,9 +117,7 @@ export const powdriveProfile: DeviceProfile = {
         },
       ],
       preview: (v) =>
-        v.ac_charge_battery
-          ? `Grid power will charge your battery at up to ${v.grid_charge_battery_current_a} A whenever it falls below ${v.grid_charging_start_capacity_pct}%.`
-          : "Your battery will only be charged by solar power — grid charging is off.",
+        `When grid charging is allowed, it starts below ${v.grid_charging_start_capacity_pct}% and uses up to ${v.grid_charge_battery_current_a} A.`,
     },
 
     gridExport: {
@@ -167,18 +166,34 @@ export const powdriveProfile: DeviceProfile = {
         { key: "battery_capacity_ah", label: "Battery capacity", type: "number", unit: "Ah", step: 1 },
         {
           key: "battery_mode_source",
-          label: "Battery chemistry",
+          label: "Battery is controlled by",
           type: "select",
           destructive: true,
-          options: ["Lead-acid", "Lithium"],
-          description: "Changing chemistry resets voltage thresholds and can affect safety behavior.",
+          options: [
+            { value: 0, label: "Voltage" },
+            { value: 1, label: "Capacity (%)" },
+            { value: 2, label: "No battery" },
+          ],
+          description: "Decides whether the voltage or the percentage limits are used.",
         },
         {
           key: "lithium_battery_type",
           label: "Lithium battery brand",
           type: "select",
           destructive: true,
-          options: ["Pylon", "Wattsonic", "Dyness", "BYD", "Other"],
+          options: [
+            { value: 0, label: "Pylon / Solax / general CAN" },
+            { value: 1, label: "Tianbangda RS485 Modbus" },
+            { value: 2, label: "KOK" },
+            { value: 3, label: "Keith" },
+            { value: 4, label: "Topai" },
+            { value: 5, label: "Pylon RS485" },
+            { value: 6, label: "Jielisi RS485" },
+            { value: 7, label: "Sunwoda RS485" },
+            { value: 8, label: "Xinruineng RS485" },
+            { value: 9, label: "Tianbangda RS485" },
+            { value: 10, label: "Shenggao CAN" },
+          ],
         },
       ],
     },
@@ -226,7 +241,7 @@ export const powdriveProfile: DeviceProfile = {
       fields: [
         { key: "battery_equalization_voltage_v", label: "Equalization voltage", type: "number", unit: "V", step: 0.1 },
         { key: "battery_equalization_day_cycle", label: "Cycle interval", type: "number", unit: "days", step: 1 },
-        { key: "battery_equalization_time", label: "Duration", type: "number", unit: "min", step: 5 },
+        { key: "battery_equalization_time", label: "Duration", type: "number", unit: "h", step: 0.5 },
       ],
     },
 
@@ -265,7 +280,11 @@ export const powdriveProfile: DeviceProfile = {
           key: "generator_port_usage",
           label: "Generator port role",
           type: "select",
-          options: ["Generator", "Grid"],
+          options: [
+            { value: 0, label: "Generator" },
+            { value: 1, label: "Smart load" },
+            { value: 2, label: "Micro inverter" },
+          ],
         },
         { key: "generator_max_run_time_h", label: "Max run time", type: "number", unit: "h", step: 1 },
         { key: "generator_down_time_h", label: "Min off time", type: "number", unit: "h", step: 1 },
@@ -288,7 +307,11 @@ export const powdriveProfile: DeviceProfile = {
       title: "TOU schedule (6 programs)",
       description: "Time-of-Use windows for charging and discharging. Values map to Powdrive Prog 1–6 registers.",
       fields: [
-        ...progFields(0, 2359, "time", "HHMM"),
+        ...[1, 2, 3, 4, 5, 6].map((i) => ({
+          key: `prog${i}_time`,
+          label: `Prog ${i} — start time`,
+          type: "time" as const,
+        })),
         ...progFields(0, 20000, "power_w", "W", 100),
         ...progFields(40, 62, "voltage_v", "V", 0.1),
         ...progFields(0, 100, "capacity_pct", "%"),
@@ -296,7 +319,12 @@ export const powdriveProfile: DeviceProfile = {
           key: `prog${i}_charge_mode`,
           label: `Prog ${i} — charge mode`,
           type: "select" as const,
-          options: ["No charge/discharge", "Charge", "Discharge", "Grid priority"],
+          options: [
+            { value: 0, label: "No grid or generator charging" },
+            { value: 1, label: "Grid charging" },
+            { value: 2, label: "Generator charging" },
+            { value: 3, label: "Grid and generator charging" },
+          ],
         })),
       ],
     },
@@ -326,7 +354,10 @@ export const powdriveProfile: DeviceProfile = {
           key: "solar_arc_fault_mode",
           label: "Solar arc-fault detection",
           type: "select",
-          options: ["Disabled", "Enabled"],
+          options: [
+            { value: 0, label: "Close" },
+            { value: 1, label: "Open" },
+          ],
         },
       ],
     },
@@ -344,13 +375,10 @@ export const powdriveProfile: DeviceProfile = {
           type: "select",
           destructive: true,
           options: [
-            "VDE0126 (DE)",
-            "AS4777 (AU)",
-            "G83 (UK)",
-            "CEI0-21 (IT)",
-            "NRS097 (ZA)",
-            "VDE4105 (DE)",
-            "Custom",
+            { value: 0, label: "General standard" },
+            { value: 1, label: "UL1741 & IEEE1547" },
+            { value: 2, label: "CPUC Rule 21" },
+            { value: 3, label: "SRD-UL1741" },
           ],
           description: "Grid connection standard. Inverter may restart when changed.",
         },
@@ -358,35 +386,45 @@ export const powdriveProfile: DeviceProfile = {
           key: "grid_type_setting",
           label: "Grid phase",
           type: "select",
-          options: ["Single-phase", "Split-phase", "Three-phase"],
+          options: [
+            { value: 0, label: "Single-phase 220/230/240 V" },
+            { value: 1, label: "Split-phase 120/240 V" },
+            { value: 2, label: "Three-phase 208 V" },
+            { value: 3, label: "Single-phase 120 V" },
+          ],
         },
         {
           key: "grid_phase_sequence",
           label: "Phase sequence",
           type: "select",
-          options: ["ABC", "ACB"],
+          options: [
+            { value: 0, label: "0 / 120 / 240" },
+            { value: 1, label: "0 / 240 / 120" },
+          ],
         },
         {
           key: "limit_control_function",
-          label: "Export limit control",
+          label: "What may be exported",
           type: "select",
-          options: ["Disabled", "Grid CT", "Inverter CT"],
+          options: [
+            { value: 0, label: "Selling allowed" },
+            { value: 1, label: "Nothing beyond the backup load" },
+            { value: 2, label: "Nothing beyond the home (CT)" },
+          ],
         },
         {
           key: "external_ct_direction",
           label: "CT clamp direction",
-          type: "select",
-          options: ["Normal", "Reversed"],
-          description: "Reverse if import/export readings appear swapped.",
+          type: "number",
+          description: "Raw register value. Its meaning is still being confirmed.",
         },
         { key: "max_solar_sell_power_w", label: "Max solar sell power", type: "number", unit: "W", step: 100 },
         { key: "tou_selling", label: "TOU selling", type: "toggle" },
         {
-          key: "solar_priority",
-          label: "Solar priority (default)",
-          type: "select",
-          options: ["Battery First", "Load First"],
-          description: "Duplicates the Energy strategy card; changing here changes both.",
+          key: "ac_charge_battery",
+          label: "Grid charging allowed",
+          type: "number",
+          description: "Raw register value. Its meaning is still being confirmed.",
         },
       ],
     },
@@ -408,18 +446,17 @@ export const powdriveProfile: DeviceProfile = {
   ],
 
   defaults: {
-    strategy: "1",
+    strategy: "3",
     reserve: { battery_shutdown_capacity_pct: 20, battery_restart_capacity_pct: 30 },
     gridCharging: {
-      ac_charge_battery: false,
       grid_charge_battery_current_a: 50,
       grid_charging_start_capacity_pct: 20,
     },
     gridExport: { solar_sell: true, max_export_power_w: 8000, zero_export_power_w: 20 },
     identity: {
       battery_capacity_ah: 280,
-      battery_mode_source: "Lithium",
-      lithium_battery_type: "Pylon",
+      battery_mode_source: 1,
+      lithium_battery_type: 0,
     },
     currentLimits: { battery_max_charge_current_a: 100, battery_max_discharge_current_a: 100 },
     voltageThresholds: {
@@ -432,13 +469,13 @@ export const powdriveProfile: DeviceProfile = {
     equalization: {
       battery_equalization_voltage_v: 55.0,
       battery_equalization_day_cycle: 30,
-      battery_equalization_time: 60,
+      battery_equalization_time: 1,
     },
     chargerAdvanced: { grid_charging_start_voltage_v: 48.0 },
     inverter: { gen_peak_shaving_power_w: 8000, grid_peak_shaving_power_w: 8000 },
     generator: {
       generator_charge_enabled: false,
-      generator_port_usage: "Generator",
+      generator_port_usage: 0,
       generator_max_run_time_h: 12,
       generator_down_time_h: 1,
       generator_charging_start_voltage_v: 48.0,
@@ -452,7 +489,7 @@ export const powdriveProfile: DeviceProfile = {
         [`prog${i}_power_w`, 3000],
         [`prog${i}_voltage_v`, 52.0],
         [`prog${i}_capacity_pct`, 80],
-        [`prog${i}_charge_mode`, "No charge/discharge"],
+        [`prog${i}_charge_mode`, 0],
       ]),
     ),
     smartLoad: {
@@ -461,16 +498,14 @@ export const powdriveProfile: DeviceProfile = {
       smartload_on_voltage_v: 53.0,
       smartload_on_capacity_pct: 60,
     },
-    protection: { solar_arc_fault_mode: "Enabled" },
+    protection: { solar_arc_fault_mode: 1 },
     installer: {
-      grid_standard: "AS4777 (AU)",
-      grid_type_setting: "Single-phase",
-      grid_phase_sequence: "ABC",
-      limit_control_function: "Grid CT",
-      external_ct_direction: "Normal",
+      grid_standard: 0,
+      grid_type_setting: 0,
+      grid_phase_sequence: 0,
+      limit_control_function: 0,
       max_solar_sell_power_w: 8000,
       tou_selling: false,
-      solar_priority: "Load First",
     },
   },
 };

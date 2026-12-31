@@ -174,3 +174,34 @@ There is no register for DRM, dry contact or terminal resistor; Deye exposes dry
 | Equalisation | `PBEQE/T/P/V/OT/A` |
 
 Grid export, meter, CT, smart load, TOU windows and Wi-Fi don't exist on these units, so those design fields are hidden for Voltronic (not just disabled).
+
+---
+
+## How settings are read and written (step 1, 2026-12-31)
+
+Applies to all three families. Code: `system_b/device_server/commands/command_executor.py` (`_query_settings`, `_update_settings`) and `devices/adapter_factory.py`. The limits, options and locks below live in `register_maps/*.json` and `command_definitions.py`; those files are the source of truth.
+
+- **Read:** only the requested settings, neighbouring registers grouped into one read.
+- **Write:** check every value, read the current values, write only what differs, read back. If one setting is refused, the ones already changed are put back.
+- **Bit fields** (Powdrive 146 and 172-178) change only their own bits.
+- **Result per setting:** `saved`, `rejected`, `not_confirmed`, `not_written` or `rolled_back`. If anything was not saved, the command is stored as `failed` with the reason and the per-setting result.
+
+### Shown but not writable for now
+| Family | Setting | Why |
+|---|---|---|
+| Powdrive | 129, 130, 141, 144 | Meaning on this model is not confirmed. Compare with the inverter's own screen first |
+| Powdrive | 182, 184 | Grid standard and grid type: installer safety settings |
+| Powdrive | 178, 179 as whole registers | Only their documented bit fields may be written |
+| Senergy | `modbus_address` | A change cuts the connection to the logger |
+| Voltronic | Solar feed to grid, charger priority "utility", factory reset | Reserved or undocumented in PI30MAX, or cannot be undone |
+
+Wi-Fi registers 0x3060-0x307F are never read or written.
+
+### Still to confirm on real hardware
+- Senergy windows 2 and 3 and the 0x2168 block, and rated power as the upper limit for power settings.
+- Senergy caps: max discharge current 200 A and battery 1000 Ah are lower than the reference unit's 210 A and 1120 Ah.
+- Powdrive 106 (equalisation time): 0.5 h per step.
+
+### Tests
+- `system_b/tests/unit/commands/`: engine against simulated inverters.
+- `frontend/e2e/inverter-settings.spec.ts`: browser tests through the whole stack; the setup is described at the top of the file.

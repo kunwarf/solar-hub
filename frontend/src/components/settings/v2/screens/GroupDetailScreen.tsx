@@ -7,7 +7,7 @@
  * field warnings render above the field list as summary lines.
  */
 import type { DeviceProfile } from "../profiles/types";
-import { Alert, Button, ScreenHeader } from "../primitives";
+import { Alert, Button, ScreenHeader, UnreadNotice, type UnreadState } from "../primitives";
 import { SchemaField } from "../fields";
 import { checkSection } from "../validation";
 
@@ -31,6 +31,8 @@ export function GroupDetailScreen({
   requestConfirm,
   onBack,
   readOnly,
+  unread,
+  lockedKeys,
 }: {
   profile: DeviceProfile;
   sectionId: string;
@@ -44,6 +46,9 @@ export function GroupDetailScreen({
   requestConfirm: (label: string, apply: () => void) => void;
   onBack: () => void;
   readOnly?: boolean;
+  /** Set until the section has been read from the inverter. */
+  unread?: UnreadState;
+  lockedKeys: Set<string>;
 }) {
   const section = profile.sections[sectionId];
   if (!section) return null;
@@ -78,7 +83,11 @@ export function GroupDetailScreen({
           </div>
         )}
 
-        {section.kind === "schedule" ? (
+        {unread ? (
+          <div className="rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 px-5 py-3">
+            <UnreadNotice {...unread} />
+          </div>
+        ) : section.kind === "schedule" ? (
           <div className="rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 px-5">
             <SchemaField
               field={section.toggleField}
@@ -98,6 +107,7 @@ export function GroupDetailScreen({
                 onChange={(v) => patch({ [f.key]: v })}
                 requestConfirm={requestConfirm}
                 disabled={readOnly}
+                locked={lockedKeys.has(f.key)}
               />
             ))}
           </div>

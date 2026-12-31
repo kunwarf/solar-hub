@@ -11,8 +11,8 @@
 import type { ReactNode } from "react";
 import type { Section, SliderField, StrategyOption, WindowField, ScheduleWindow } from "./profiles/types";
 import { SafeZoneSlider } from "./SafeZoneSlider";
-import { SchemaField, NumberField, TimeField } from "./fields";
-import { Switch, TaskCard, type Accent } from "./primitives";
+import { SchemaField, NumberField, TimeField, sameKind } from "./fields";
+import { Switch, TaskCard, type Accent, type UnreadState } from "./primitives";
 import type { CrossFieldWarning } from "./validation";
 
 /* ------------------------------------------------------------------ */
@@ -103,6 +103,7 @@ export interface DynamicSliderCardProps {
   onReset: () => void;
   warnings?: CrossFieldWarning[];
   readOnly?: boolean;
+  unread?: UnreadState;
 }
 
 export function DynamicSliderCard({
@@ -119,10 +120,11 @@ export function DynamicSliderCard({
   onReset,
   warnings = [],
   readOnly,
+  unread,
 }: DynamicSliderCardProps) {
   const toggleField = section.fields.find((f) => f.type === "toggle") as SliderField | undefined;
   const sliderFields = section.fields.filter((f) => f.type !== "toggle");
-  const preview = section.preview ? section.preview(values) : undefined;
+  const preview = section.preview && !unread ? section.preview(values) : undefined;
   const warningsByKey = new Map<string | null, string[]>();
   warnings.forEach((w) => {
     const arr = warningsByKey.get(w.key) ?? [];
@@ -142,6 +144,7 @@ export function DynamicSliderCard({
       onReset={onReset}
       readOnly={readOnly}
       preview={preview}
+      unread={unread}
     >
       <div className="flex flex-col gap-4">
         {toggleField && (
@@ -149,7 +152,7 @@ export function DynamicSliderCard({
             id={title.replace(/\s+/g, "-").toLowerCase()}
             label={toggleField.label}
             checked={!!values[toggleField.key]}
-            onChange={(v) => onPatch(toggleField.key, v)}
+            onChange={(v) => onPatch(toggleField.key, sameKind(values[toggleField.key], v))}
             disabled={readOnly}
           />
         )}
@@ -158,11 +161,16 @@ export function DynamicSliderCard({
           {sliderFields.map((f) => {
             const shown = !toggleField || !!values[toggleField.key] || f.alwaysVisible;
             if (!shown) return null;
-            const min = f.minFrom
-              ? (values[f.minFrom.key] ?? f.min ?? 0) + (f.minFrom.offset || 0)
-              : f.min ?? 0;
-            const max = f.max ?? 100;
-            const val = Math.min(Math.max(values[f.key] ?? min, min), max);
+            // Widen the range when the inverter holds a value outside it, so
+            // the slider always shows the real value.
+            const val = values[f.key];
+            const min = Math.min(
+              val,
+              f.minFrom
+                ? (values[f.minFrom.key] ?? f.min ?? 0) + (f.minFrom.offset || 0)
+                : f.min ?? 0,
+            );
+            const max = Math.max(val, f.max ?? 100);
             const fieldWarnings = warningsByKey.get(f.key) ?? [];
             return (
               <div key={f.key}>
@@ -218,6 +226,8 @@ export function FieldsHomeCard({
   onReset,
   requestConfirm,
   readOnly,
+  unread,
+  lockedKeys,
 }: {
   icon: ReactNode;
   title: string;
@@ -232,8 +242,10 @@ export function FieldsHomeCard({
   onReset: () => void;
   requestConfirm: (label: string, apply: () => void) => void;
   readOnly?: boolean;
+  unread?: UnreadState;
+  lockedKeys?: Set<string>;
 }) {
-  const preview = section.preview ? section.preview(values) : undefined;
+  const preview = section.preview && !unread ? section.preview(values) : undefined;
   const isVisible = (f: any) =>
     !f.showIf || values[f.showIf.key] === f.showIf.equals;
   return (
@@ -248,6 +260,7 @@ export function FieldsHomeCard({
       onReset={onReset}
       readOnly={readOnly}
       preview={preview}
+      unread={unread}
     >
       <div className="flex flex-col -my-1">
         {section.fields.filter(isVisible).map((f) => (
@@ -258,6 +271,7 @@ export function FieldsHomeCard({
             onChange={(v) => patch(f.key, v)}
             requestConfirm={requestConfirm}
             disabled={readOnly}
+            locked={lockedKeys?.has(f.key)}
           />
         ))}
       </div>

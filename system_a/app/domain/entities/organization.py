@@ -40,6 +40,10 @@ class OrganizationSettings:
     alert_notifications_enabled: bool = True
     daily_report_enabled: bool = True
     weekly_report_enabled: bool = True
+    alert_email_enabled: bool = True
+    alert_sms_enabled: bool = False
+    report_frequency: str = "weekly"
+    default_dashboard: str = "overview"
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize to dictionary."""
@@ -54,7 +58,11 @@ class OrganizationSettings:
             'max_devices_per_site': self.max_devices_per_site,
             'alert_notifications_enabled': self.alert_notifications_enabled,
             'daily_report_enabled': self.daily_report_enabled,
-            'weekly_report_enabled': self.weekly_report_enabled
+            'weekly_report_enabled': self.weekly_report_enabled,
+            'alert_email_enabled': self.alert_email_enabled,
+            'alert_sms_enabled': self.alert_sms_enabled,
+            'report_frequency': self.report_frequency,
+            'default_dashboard': self.default_dashboard
         }
 
     @classmethod
@@ -71,7 +79,11 @@ class OrganizationSettings:
             max_devices_per_site=data.get('max_devices_per_site', 100),
             alert_notifications_enabled=data.get('alert_notifications_enabled', True),
             daily_report_enabled=data.get('daily_report_enabled', True),
-            weekly_report_enabled=data.get('weekly_report_enabled', True)
+            weekly_report_enabled=data.get('weekly_report_enabled', True),
+            alert_email_enabled=data.get('alert_email_enabled', True),
+            alert_sms_enabled=data.get('alert_sms_enabled', False),
+            report_frequency=data.get('report_frequency', 'weekly'),
+            default_dashboard=data.get('default_dashboard', 'overview')
         )
 
 
@@ -221,6 +233,25 @@ class Organization(AggregateRoot):
             return member.role in (UserRole.OWNER, UserRole.ADMIN)
         return False
 
+    def can_manage_devices(self, user_id: UUID) -> bool:
+        """
+        Check if user can change device settings.
+
+        Matches the frontend's "manage_devices" permission: everyone except
+        viewers, i.e. owner, admin, manager and installer.
+        """
+        if self.is_owner(user_id):
+            return True
+        member = self.get_member(user_id)
+        if member and member.status == MembershipStatus.ACTIVE:
+            return member.role in (
+                UserRole.OWNER,
+                UserRole.ADMIN,
+                UserRole.MANAGER,
+                UserRole.INSTALLER,
+            )
+        return False
+
     def add_member(
         self,
         user_id: UUID,
@@ -351,10 +382,13 @@ class Organization(AggregateRoot):
         name: Optional[str] = None,
         description: Optional[str] = None
     ) -> None:
-        """Update organization details."""
+        """
+        Update organization details.
+
+        The slug stays as it is: it must be unique, while names may repeat.
+        """
         if name is not None:
             self.name = name
-            self.slug = self._generate_slug(name)
         if description is not None:
             self.description = description
 

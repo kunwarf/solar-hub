@@ -180,6 +180,36 @@ export interface TaskCardProps {
   readOnly?: boolean;
   children: ReactNode;
   preview?: string;
+  /** Set until every value on the card has been read from the inverter.
+   *  Controls stay hidden: a slider with no value would show a made-up one. */
+  unread?: UnreadState;
+}
+
+/** Why a section has no values to show yet. */
+export interface UnreadState {
+  loading: boolean;
+  onRetry: () => void;
+}
+
+export function UnreadNotice({ loading, onRetry }: UnreadState) {
+  if (loading) {
+    return (
+      <div role="status" className="flex items-center gap-2 py-3 text-[13px] text-zinc-500 dark:text-zinc-400">
+        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+        Reading from the inverter…
+      </div>
+    );
+  }
+  return (
+    <div role="alert" className="flex flex-wrap items-center justify-between gap-3 py-2">
+      <p className="text-[13px] text-zinc-600 dark:text-zinc-300">
+        Could not read these settings from the inverter.
+      </p>
+      <Button variant="outline" onClick={onRetry}>
+        Try again
+      </Button>
+    </div>
+  );
 }
 
 export function TaskCard({
@@ -194,8 +224,9 @@ export function TaskCard({
   readOnly,
   children,
   preview,
+  unread,
 }: TaskCardProps) {
-  const showFooter = dirty && !readOnly;
+  const showFooter = dirty && !readOnly && !unread;
   return (
     <div className="rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-sm hover:shadow-md transition-shadow overflow-hidden flex flex-col">
       <div className={`h-1 w-full transition-colors ${ACCENT_CLASS[accent]}`} />
@@ -209,8 +240,8 @@ export function TaskCard({
             <p className="text-[13px] text-zinc-500 dark:text-zinc-400 mt-0.5">{description}</p>
           </div>
         </div>
-        <div className="flex-1">{children}</div>
-        {preview && (
+        <div className="flex-1">{unread ? <UnreadNotice {...unread} /> : children}</div>
+        {preview && !unread && (
           <p className="text-[13px] italic text-zinc-500 dark:text-zinc-400 border-t border-dashed border-zinc-200 dark:border-zinc-800 pt-3">
             {preview}
           </p>

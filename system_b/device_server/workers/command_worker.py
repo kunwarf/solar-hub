@@ -243,6 +243,21 @@ class CommandWorker:
                 f"success={result.get('success')}, error={result.get('error')}"
             )
 
+            if result.get("success") is False:
+                # The executor ran but the device did not do what was asked
+                # (validation error, NAK, value not kept, ...).  Store it as
+                # FAILED together with the result, so the per-setting outcome
+                # is still available to the caller.
+                error_message = result.get("error") or "Command failed"
+                if self._mark_failed:
+                    await self._mark_failed(command_id, error_message, result)
+                    logger.info(f"[COMMAND_WORKER] Marked command {command_id} as FAILED")
+                self._commands_failed += 1
+                logger.warning(
+                    f"[COMMAND_WORKER] ✗ Command {command_id} failed: {error_message}"
+                )
+                return
+
             # Mark as completed
             if self._mark_completed:
                 await self._mark_completed(command_id, result)

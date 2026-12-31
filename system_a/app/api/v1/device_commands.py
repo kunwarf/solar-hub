@@ -89,8 +89,14 @@ async def check_device_access(
     device_id: UUID,
     user: User,
     uow: UnitOfWork,
+    require_manage: bool = False,
 ) -> None:
-    """Check if user has access to the device."""
+    """
+    Check if user has access to the device.
+
+    With require_manage=True the user must also be allowed to change device
+    settings (viewers are refused).
+    """
     device = await uow.devices.get_by_id(device_id)
 
     if not device:
@@ -112,6 +118,12 @@ async def check_device_access(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have access to this device",
+        )
+
+    if require_manage and not org.can_manage_devices(user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your role does not allow changing device settings",
         )
 
 
@@ -252,7 +264,7 @@ async def update_device_settings(
     system_b_client: SystemBClient = Depends(get_system_b_client_instance),
 ) -> UpdateSettingsResponse:
     """Update settings on the physical device."""
-    await check_device_access(device_id, current_user, uow)
+    await check_device_access(device_id, current_user, uow, require_manage=True)
 
     # Get device to find site_id
     device = await uow.devices.get_by_id(device_id)

@@ -68,6 +68,9 @@ async def create_command(
             expires_in_minutes=request.expires_in_minutes,
             priority=request.priority,
         )
+        # The session dependency commits only after the response is sent, so
+        # a caller asking for the status at once could get a 404.
+        await session.commit()
 
         logger.info(
             f"[COMMAND_API] ✓ Command created successfully: "
