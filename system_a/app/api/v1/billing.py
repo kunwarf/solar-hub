@@ -15,6 +15,7 @@ from ..dependencies import (
     get_unit_of_work,
     require_admin,
 )
+from .devices import check_site_access
 from ..schemas.billing_schemas import (
     TariffPlanCreate,
     TariffPlanResponse,
@@ -43,6 +44,24 @@ from ...infrastructure.database.repositories.billing_repository import SQLAlchem
 from ...infrastructure.database.repositories.site_repository import SQLAlchemySiteRepository
 
 router = APIRouter(prefix="/billing", tags=["Billing"])
+
+
+async def can_see_site(
+    site_id: UUID,
+    current_user: User = Depends(get_current_user),
+    uow: UnitOfWork = Depends(get_unit_of_work),
+) -> None:
+    """Only members of the site's organization see its billing."""
+    await check_site_access(site_id, current_user, uow)
+
+
+async def can_change_site(
+    site_id: UUID,
+    current_user: User = Depends(get_current_user),
+    uow: UnitOfWork = Depends(get_unit_of_work),
+) -> None:
+    """Viewers do not change the billing of a site."""
+    await check_site_access(site_id, current_user, uow, require_manage=True)
 
 
 # Dependency for billing service
@@ -204,6 +223,7 @@ async def simulate_bill(
     and applicable tariff. Also provides savings analysis if solar
     generation data is included.
     """
+    await check_site_access(request.site_id, current_user, uow, require_manage=True)
     try:
         service_request = ServiceSimulationRequest(
             site_id=request.site_id,
@@ -234,6 +254,7 @@ async def simulate_bill(
     "/simulations",
     response_model=SimulationListResponse,
     summary="List simulations for a site",
+    dependencies=[Depends(can_see_site)],
 )
 async def list_simulations(
     site_id: UUID = Query(..., description="Site ID"),
@@ -267,6 +288,7 @@ async def list_simulations(
 async def get_simulation(
     simulation_id: UUID,
     current_user: User = Depends(get_current_user),
+    uow: UnitOfWork = Depends(get_unit_of_work),
     billing_service: BillingService = Depends(get_billing_service),
 ):
     """Get a specific billing simulation by ID."""
@@ -277,6 +299,7 @@ async def get_simulation(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Simulation not found",
         )
+    await check_site_access(simulation.site_id, current_user, uow)
 
     return _simulation_to_response(simulation)
 
@@ -285,6 +308,7 @@ async def get_simulation(
     "/summary/{site_id}/{year}",
     response_model=YearlySummaryResponse,
     summary="Get yearly billing summary",
+    dependencies=[Depends(can_see_site)],
 )
 async def get_yearly_summary(
     site_id: UUID,
@@ -301,6 +325,7 @@ async def get_yearly_summary(
     "/recalculate",
     status_code=status.HTTP_200_OK,
     summary="Recalculate billing for a period",
+    dependencies=[Depends(can_change_site)],
 )
 async def recalculate_billing(
     site_id: UUID = Query(..., description="Site ID"),
@@ -534,6 +559,7 @@ async def recalculate_billing(
     "/compare",
     response_model=TariffComparisonResponse,
     summary="Compare tariff plans",
+    dependencies=[Depends(can_see_site)],
 )
 async def compare_tariffs(
     request: TariffComparisonRequest,

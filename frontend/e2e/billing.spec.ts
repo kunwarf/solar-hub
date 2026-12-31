@@ -12,9 +12,9 @@ const SITE = env.SETTINGS_E2E_BILLING_SITE ?? '';
 test.skip(!API || !SITE, 'SETTINGS_E2E_API or SETTINGS_E2E_BILLING_SITE is not set');
 test.describe.configure({ timeout: 60_000 });
 
-async function login(page: Page, request: APIRequestContext) {
+async function login(page: Page, request: APIRequestContext, email = env.SETTINGS_E2E_OWNER) {
   const { user, tokens } = await (await request.post(`${API}/auth/login`, {
-    data: { email: env.SETTINGS_E2E_OWNER, password: env.SETTINGS_E2E_PASSWORD },
+    data: { email, password: env.SETTINGS_E2E_PASSWORD },
   })).json();
   await page.addInitScript(([u, t]) => {
     localStorage.setItem('solar_hub_access_token', t.access_token);
@@ -145,4 +145,17 @@ test('Recalculate Billing gives the same bill as the nightly job', async ({ page
     expect(again[key], key).toBe(nightly[key]);
   }
   await page.screenshot({ path: info.outputPath('recalculated.png') });
+});
+
+test('A viewer sees the bill but cannot change it', async ({ page, request }, info) => {
+  const headers = await login(page, request, 'viewer@example.com');
+  expect((await request.get(`${API}/billing/config/${SITE}`, { headers })).status()).toBe(200);
+  const period = `site_id=${SITE}&period_start=2026-12-30&period_end=2026-12-30`;
+  expect((await request.post(`${API}/billing/recalculate?${period}`, { headers })).status()).toBe(403);
+  await page.goto('/billing');
+  await page.getByText(/Skip for now/).click({ timeout: 5_000 }).catch(() => {});
+  await expect(page.getByRole('button', { name: 'Refresh Data' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Recalculate Billing' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Configure Billing' })).toHaveCount(0);
+  await page.screenshot({ path: info.outputPath('viewer.png') });
 });
