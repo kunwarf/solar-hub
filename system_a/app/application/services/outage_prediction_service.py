@@ -8,10 +8,9 @@ Algorithm:
   1. Look at the last 60 days of completed outages for this site.
   2. Filter to today's day-of-week (Monday outages predict Monday, etc.).
   3. Bucket by 2-hour PKT slot (0–1, 2–3, 4–5, … 22–23).
-  4. Compute occurrence rate = hit_count / total_days_sampled.
-  5. Apply recency override: if the same slot occurred in all of the last 3
-     consecutive occurrences of today's weekday, always flag it as HIGH.
-  6. Return OutagePrediction objects for slots with rate >= 50%.
+  4. Estimate the probability: the share of this weekday, together with the share
+     of all days, which counts like two days (a beta-binomial estimate).
+  5. Return OutagePrediction objects for slots with rate >= 50%.
 
 Confidence bands:
   ≥ 75% → 'high'
@@ -41,7 +40,6 @@ _HISTORY_DAYS       = 60
 _SLOT_HOURS         = 2      # analyse in 2-hour blocks
 _MIN_RATE_TO_REPORT = 0.50   # slots below 50% are not returned
 _HIGH_CONFIDENCE    = 0.75
-_RECENCY_STREAK     = 3      # consecutive weekday occurrences for recency override
 
 
 class OutagePredictionService:

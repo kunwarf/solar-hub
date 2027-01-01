@@ -163,7 +163,7 @@ class TelemetryService:
         active_alerts = 0
         critical_alerts = 0
         if self._alert_repo:
-            alerts = await self._alert_repo.list_alerts(site_id=site_id, resolved=False)
+            alerts = await self._alert_repo.get_active_alerts(site.organization_id, site_id)
             active_alerts = len(alerts)
             critical_alerts = len([a for a in alerts if a.severity.value == 'critical'])
 
@@ -228,10 +228,10 @@ class TelemetryService:
         total_active_alerts = 0
         total_critical_alerts = 0
         if self._alert_repo:
-            for site in active_sites:
-                alerts = await self._alert_repo.list_alerts(site_id=site.id, resolved=False)
-                total_active_alerts += len(alerts)
-                total_critical_alerts += len([a for a in alerts if a.severity.value == 'critical'])
+            alerts = [a for a in await self._alert_repo.get_active_alerts(organization_id)
+                      if a.site_id in site_ids]
+            total_active_alerts = len(alerts)
+            total_critical_alerts = len([a for a in alerts if a.severity.value == 'critical'])
 
         # Build top sites list with energy data
         top_sites = []

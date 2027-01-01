@@ -13,16 +13,12 @@ import {
   Bell,
   HelpCircle,
   User,
+  CalendarCheck,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useTheme } from "@/hooks/use-theme";
+import { useActiveAlertCount } from "@/hooks/useAlerts";
 import { Badge } from "@/components/ui/badge";
-
-// Mock alert count - in real app this would come from context/state
-const useAlertCount = () => {
-  // This would normally come from a context or API
-  return 3;
-};
 
 const primaryNavItems = [
   { title: "Home", url: "/", icon: LayoutDashboard },
@@ -32,6 +28,7 @@ const primaryNavItems = [
 ];
 
 const secondaryNavItems = [
+  { title: "Daily results", url: "/results", icon: CalendarCheck },
   { title: "Settings", url: "/settings", icon: Settings },
   { title: "Profile", url: "/profile", icon: User },
   { title: "Help", url: "/help", icon: HelpCircle },
@@ -48,7 +45,7 @@ export function MobileBottomNav() {
   const [expanded, setExpanded] = useState(false);
   const location = useLocation();
   const { theme, toggleTheme } = useTheme();
-  const alertCount = useAlertCount();
+  const alertCount = useActiveAlertCount();
 
   const handleNavClick = () => {
     triggerHaptic();

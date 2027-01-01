@@ -82,3 +82,14 @@ async def test_a_site_can_be_created():
     ), MagicMock(), uow)
     assert (response.description, response.address.street, response.geo_location.latitude) == ("Tube well", "Canal Road", 30.2)
     assert response.configuration.disco_provider == "lesco"
+
+
+@pytest.mark.asyncio
+async def test_the_minimum_billed_demand_is_saved_kept_and_cleared():
+    site = _site()
+    stored = lambda: SiteConfiguration.from_dict(site.configuration.to_dict()).minimum_demand_pct
+    assert stored() is None
+    for sent, kept in (({"minimum_demand_pct": 0}, 0), ({"minimum_demand_pct": 40}, 40), ({}, 40),
+                       ({"minimum_demand_pct": None}, None)):
+        response = await _update(site, configuration=SENT | sent)
+        assert (stored(), response.configuration.minimum_demand_pct) == (kept, kept)

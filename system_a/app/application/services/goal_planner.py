@@ -13,15 +13,27 @@ import math
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Tuple
 
+from .forecast import SPARE
+
 STEP = 0.25                 # hours
 DAY_START, HORIZON = 6, 34
 SLOTS = int((HORIZON - DAY_START) / STEP)
 EFFICIENCY = 0.95           # one way
-SPARE = 1.2                 # 20 % more than the average night needs
-MIN_BILLED = .25            # share of the sanctioned load that is billed as demand anyway
-PEAK = (18, 22)             # hours when power costs most
+MIN_BILLED = .25            # share of the sanctioned load that is billed as demand anyway, unless the site says
+PEAK = (18, 22)             # hours when power costs most, unless the tariff of the site says
+EVENING = (18, 22)          # the heavy hours of a home: charge before or after them
 FOREVER = 99.0              # "until the sun returns"
+AWAY_USE = .35              # of the usual home use, while nobody is there
 _EPS = 1e-9
+
+# "Just for today": what a person asked for until 06:00
+TODAY = {
+    "full": "Charge to 100% now",
+    "nogrid": "No grid charging today",
+    "away": "We are away",
+    "pause": "Pause automation",
+    "safe": "Not today",
+}
 
 GOALS = {
     "self": "Maximise self-sufficiency",
@@ -66,6 +78,9 @@ class Home:
     export_kw: float = 5.0                # what the inverter may export
     battery_kw: float = 5.0               # what the battery may deliver
     demand_kw: float = 0.0                # highest demand on this bill so far
+    min_billed: float = MIN_BILLED
+    peak: Optional[Tuple[int, int]] = PEAK      # None: power costs the same all evening
+    spare: float = SPARE                  # how much more than the predicted use is kept
 
 
 @dataclass(frozen=True)
@@ -235,14 +250,21 @@ def _needed(home: Home, sun, floor: float) -> List[float]:
         t = hour_of(i)
         until = tomorrow if first is None or t >= last else first if t < first else last
         short = sum(max(0.0, home.load[j] - home.pv_low[j]) for j in range(i, slot_of(until))) * STEP
-        needs.append(floor + short / EFFICIENCY * SPARE / home.battery_kwh * 100)
+        needs.append(floor + short / EFFICIENCY * home.spare / home.battery_kwh * 100)
     return needs
 
 
-def make_plan(home: Home, goal: str, save_for_peak: bool = False, fixed: Fixed = Fixed()) -> Plan:
+def make_plan(home: Home, goal: str, save_for_peak: bool = False, fixed: Fixed = Fixed(),
+              today: Optional[str] = None) -> Plan:
+    """``today`` is what a person asked for just for today, see TODAY."""
     floor, begin, why = fixed.floor, slot_of(home.start), []
     charge_w, charge_stop = fixed.charge_w, fixed.charge_stop
-    if goal == "care":
+    full_until = None
+    if today == "full" and fixed.can_schedule and fixed.windows is None:
+        full_until = EVENING[0] if home.start < EVENING[0] - 1 else min(30, home.start + 6)
+        why.append(f"You asked for a full battery. It is charged as fast as the limits allow, and kept until "
+                   f"{clock(full_until)}.")
+    elif goal == "care":
         gentle = math.floor(home.battery_kwh * 1000 / 6 / 100 + _EPS) * 100
         if not fixed.charge_w_pinned:
             charge_w = min(charge_w, gentle)
@@ -254,19 +276,22 @@ def make_plan(home: Home, goal: str, save_for_peak: bool = False, fixed: Fixed =
 
     sun = _sun_hours(home)
     raw = _needed(home, sun, floor)
-    least = 20 if goal == "care" else floor
-    need = [min(charge_stop, max(least, x)) for x in raw]
+    least = max(20, floor) if goal == "care" or today == "away" else floor
+    need = [min(charge_stop, 100 if full_until and home.start <= hour_of(i) < full_until else max(least, x))
+            for i, x in enumerate(raw)]
     dusk = DAY_START if sun[1] is None else sun[1]
     dusk_slot = slot_of(dusk)
     # The inverter holds steps, not a curve: a new one every 4 hours, rounded to the safe side.
     stepped = [need[i] if i < dusk_slot else need[dusk_slot + (i - dusk_slot) // 16 * 16] for i in range(SLOTS)]
-    saves = goal == "self" and save_for_peak and fixed.keep is None and dusk < PEAK[0] and fixed.can_schedule
+    if full_until:
+        stepped = [max(x, need[i]) if hour_of(i) < full_until else x for i, x in enumerate(stepped)]
+    saves = today != "safe" and goal == "self" and save_for_peak and home.peak and fixed.keep is None and dusk < home.peak[0] and fixed.can_schedule
     if fixed.keep is not None:
         keep = fixed.keep
     elif not fixed.can_schedule:
         keep = [floor] * SLOTS
     elif saves:
-        keep = [100 if dusk <= hour_of(i) < PEAK[0] else x for i, x in enumerate(stepped)]
+        keep = [100 if dusk <= hour_of(i) < home.peak[0] else x for i, x in enumerate(stepped)]
     else:
         keep = stepped
     setup = _Setup(floor, charge_w, charge_stop, first, keep, sell_at=need[dusk_slot])
@@ -280,11 +305,11 @@ def make_plan(home: Home, goal: str, save_for_peak: bool = False, fixed: Fixed =
     if raw[dusk_slot] > 100:
         why.append("That is more than this battery holds, so the plan aims for the fullest battery it can.")
     else:
-        why.append(f"With 20% to spare that means {math.ceil(raw[dusk_slot])}% at {clock(dusk)}, and less with "
+        why.append(f"With {home.spare - 1:.0%} to spare that means {math.ceil(raw[dusk_slot])}% at {clock(dusk)}, and less with "
                    "every hour that passes.")
 
     # Leave room in the battery for midday solar above the export limit.
-    if not first and not fixed.charge_w_pinned and home.export_kw > 0 and home.start < dusk:
+    if not first and not full_until and not fixed.charge_w_pinned and home.export_kw > 0 and home.start < dusk:
         full = _simulate(home, setup, home.pv)
         level = _simulate(home, setup, home.pv_low).soc_at(18)
         best, best_w = full.unused, charge_w
@@ -303,11 +328,13 @@ def make_plan(home: Home, goal: str, save_for_peak: bool = False, fixed: Fixed =
                    "an outage.")
     if saves:
         why.append(f"From {clock(dusk)} the battery waits. What is not needed for an outage is used from "
-                   f"{clock(PEAK[0])}, when power costs most.")
+                   f"{clock(home.peak[0])}, when power costs most.")
 
     poor = _simulate(home, setup, home.pv_low)
-    ceiling = max(home.demand_kw, home.limit_kw * MIN_BILLED, poor.demand_kw)
-    windows, too_low, over = _grid_charging(home, setup, need, sun, poor, ceiling, fixed)
+    ceiling = max(home.demand_kw, home.limit_kw * home.min_billed, poor.demand_kw)
+    if today == "nogrid":
+        fixed = replace(fixed, windows=[])
+    windows, too_low, over = _grid_charging(home, setup, need, sun, poor, ceiling, fixed, full_until)
     setup = replace(setup, windows=windows)
     day = _simulate(home, setup, home.pv)
     if windows and fixed.windows is None:
@@ -320,14 +347,15 @@ def make_plan(home: Home, goal: str, save_for_peak: bool = False, fixed: Fixed =
                    f"Charging is spread out, so the highest 30-minute demand stays within {ceiling:.1f} kW.")
     elif too_low and not windows:
         why.append("On a poor day the battery would fall below the protected level, but "
-                   + ("grid charging was turned off by hand." if fixed.windows is not None else
+                   + ("you asked for no grid charging today." if today == "nogrid" else
+                      "grid charging was turned off by hand." if fixed.windows is not None else
                       "the plan cannot set charging times on this inverter."))
     elif not too_low:
         why.append("Even on a poor day solar keeps the battery above the protected level. No grid charging is needed.")
 
     plain = _Setup(floor, fixed.charge_w, fixed.charge_stop, False, [max(floor, 20)] * SLOTS)
     now = max(begin, dusk_slot)
-    return Plan(
+    plan = Plan(
         goal=goal, setup=setup, day=day, without=_simulate(home, plain, home.pv),
         reserve=math.ceil(min(100, keep[now]) - _EPS),
         steps=[(hour_of(i), math.ceil(min(100, keep[i]) - _EPS)) for i in range(dusk_slot, slot_of(30), 16)],
@@ -335,6 +363,59 @@ def make_plan(home: Home, goal: str, save_for_peak: bool = False, fixed: Fixed =
         hours_now=_runs_for(home, home.soc / 100 * home.battery_kwh, begin, floor),
         weakest=_weakest(home, day, floor), ceiling_kw=ceiling, too_low=too_low, over_ceiling=over,
     )
+    return _safe_day(home, plan, fixed) if today == "safe" else plan
+
+
+def _safe_day(home: Home, plan: Plan, fixed: Fixed) -> Plan:
+    """
+    "Not today": solar, then battery, and tonight's level for an outage kept all
+    day.  The grid charges only when the home would be less protected than with
+    the plan: at the times of the plan, as fast as needed, without a new peak.
+    """
+    keep = fixed.keep if fixed.keep is not None else [plan.reserve] * SLOTS
+    if not fixed.can_schedule:
+        keep = [fixed.floor] * SLOTS
+
+    def day_with(windows) -> Plan:
+        setup = _Setup(fixed.floor, fixed.charge_w, fixed.charge_stop, False, keep, tuple(windows))
+        day = _simulate(home, setup, home.pv)
+        return replace(plan, setup=setup, day=day, weakest=_weakest(home, day, fixed.floor))
+
+    def weaker(a: Plan) -> bool:
+        return a.weakest[0] < plan.weakest[0] - .3 or a.day.missing > plan.day.missing + .05
+
+    best = quiet = day_with(fixed.windows or ())
+    if fixed.windows is None and plan.windows and weaker(quiet):
+        top = max(plan.ceiling_kw, plan.day.demand_kw, quiet.day.demand_kw) + .01
+        for tenth in range(10, 0, -1):       # the fastest that adds no peak, else the slowest that protects
+            slower = day_with(replace(w, watts=max(200, round(w.watts * tenth / 1000) * 100)) for w in plan.windows)
+            if weaker(slower) and best is not quiet:
+                break
+            best = slower
+            if slower.day.demand_kw <= top:
+                break
+    best.why = [f"You chose “Not today”. The home runs on solar, then battery, and {plan.reserve}% is kept all day for an "
+                "outage.", "The grid charges the battery only to keep the home protected." if best.windows else
+                "The grid does not charge the battery."]
+    best.steps = plan.steps[:1]
+    return best
+
+
+def replay(home: Home, setup: Dict[str, Any]) -> Day:
+    """A stored plan on the day as it really was.  ``setup`` is what ``stored_setup`` made."""
+    return _simulate(home, _Setup(
+        setup["floor"], setup["charge_w"], setup["charge_stop"], setup["first"],
+        setup["keep"], tuple(Window(*w) for w in setup["windows"]),
+        setup["sell_at"]), home.pv)
+
+
+def stored_setup(plan: Plan) -> Dict[str, Any]:
+    s = plan.setup
+    return {
+        "floor": s.floor, "charge_w": s.charge_w, "charge_stop": s.charge_stop, "first": s.first,
+        "sell_at": round(s.sell_at, 1), "keep": [round(x, 1) for x in s.keep],
+        "windows": [[w.start, w.end, w.soc, w.watts] for w in s.windows],
+    }
 
 
 def with_fast_charging(home: Home, plan: Plan) -> Day:
@@ -344,7 +425,7 @@ def with_fast_charging(home: Home, plan: Plan) -> Day:
     return _simulate(home, replace(plan.setup, windows=windows), home.pv)
 
 
-def _grid_charging(home, setup, need, sun, poor, ceiling, fixed) -> Tuple[Tuple[Window, ...], bool, bool]:
+def _grid_charging(home, setup, need, sun, poor, ceiling, fixed, full_until=None) -> Tuple[Tuple[Window, ...], bool, bool]:
     """
     The charging windows that keep the battery at the needed level, as slow as
     possible so that the 30-minute demand stays low.
@@ -426,8 +507,10 @@ def _grid_charging(home, setup, need, sun, poor, ceiling, fixed) -> Tuple[Tuple[
     # needed before the sun can help.
     sunset_near = sun[1] is not None and sun[1] - 1 <= start < sun[1] and first_low <= sun[1] + .01
     if first_low <= start + .01 or sunset_near:
-        if sun[0] is None:
-            end = PEAK[0] if start < PEAK[0] - 1 else min(30, max(start + 1, sun[2]))
+        if full_until:
+            end = full_until
+        elif sun[0] is None:
+            end = EVENING[0] if start < EVENING[0] - 1 else min(30, max(start + 1, sun[2]))
         elif start < sun[1] - 1:
             end = max(sun[0], start + STEP) if start <= sun[0] else min(sun[1], start + 4)
         else:
@@ -439,13 +522,13 @@ def _grid_charging(home, setup, need, sun, poor, ceiling, fixed) -> Tuple[Tuple[
     # Then let the sun try, and top up as late as possible before dusk.
     begin = windows[0].end if windows else start
     low = falls_short(simulate(), begin)
-    if low is not None and start + .01 < low <= PEAK[0]:
+    if low is not None and start + .01 < low <= EVENING[0]:
         end = max(low, begin + STEP)
         window, demand = pick(begin, end, level_for(low, low), True)
         windows.append(window)
         over |= demand > ceiling + .01
     # After an evening outage: again in the night, away from the heavy hours.
-    low = falls_short(simulate(), max(PEAK[1], start))
+    low = falls_short(simulate(), max(EVENING[1], start))
     if low is not None:
         begin = max(low, 23, start, *(w.end for w in windows))
         end = min(30, max(begin + 1, sun[2]))
@@ -517,7 +600,7 @@ def timeline(home: Home, plan: Plan) -> List[Dict[str, Any]]:
                 text = f"Only used if the battery is below {window.soc:g}%. {level}"
             else:
                 title = "Grid helps charge the battery"
-                text = f"At most {window.watts / 1000:g} kW, and it stops at {window.soc:g}%. {level}"
+                text = f"At most {round(window.watts / 1000, 1):g} kW, and it stops at {window.soc:g}%. {level}"
         elif k == "sell":
             title, text = "Solar runs the home and the extra is sold", f"At most {home.export_kw:g} kW is sold. {level}"
         elif k == "solar":

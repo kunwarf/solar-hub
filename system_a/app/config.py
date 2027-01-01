@@ -348,9 +348,20 @@ class AppSettings(BaseSettings):
                     'Add one only after its plans were tested on a real inverter.'
     )
 
+    goal_send_serials: str = Field(
+        default='',
+        description='Serial numbers of single inverters whose goal plans may be sent, for the supervised test '
+                    'of an inverter type'
+    )
+
     @property
     def goal_families(self) -> set:
         return {x.strip().lower() for x in self.goal_send_families.split(',') if x.strip()}
+
+    def may_send_goal(self, family: str, serial_number: str) -> bool:
+        """Plans for this inverter may be sent; everywhere else they are suggestions."""
+        serials = {x.strip().upper() for x in self.goal_send_serials.split(',') if x.strip()}
+        return family in self.goal_families or (serial_number or '').upper() in serials
 
     # Sub-settings
     database: DatabaseSettings = Field(default_factory=DatabaseSettings)

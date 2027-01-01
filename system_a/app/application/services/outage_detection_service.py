@@ -5,15 +5,14 @@ Runs as a background job (every 2 minutes via APScheduler).
 Reads Redis telemetry for every online site, detects grid on/off transitions,
 and writes records to the grid_outages table.
 
-Detection logic:
-  - Grid is DOWN when: grid_power_w is 0 AND working_mode indicates off-grid
-    OR grid_power_w is 0 AND battery is discharging AND pv_power_w > 0
-  - Grid is UP  when: grid_power_w != 0 (positive import or negative export)
+The grid state comes from the inverters themselves (status.grid_connected, see
+device_server/telemetry/inverter_status.py). Zero grid power is not an outage: a
+home that lives on its battery, or exports nothing, reads 0 W with the grid on.
+While no inverter tells, nothing changes: a data logger without power says nothing
+about the grid.
 
-State is kept in Redis keys (TTL=10min) to survive service restarts:
-  outage_state:{site_id}  →  "active:{outage_id}:{started_at_iso}" | "grid_up"
+The open row in grid_outages is the only state, so a restart loses nothing.
 """
-import json
 import logging
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional
@@ -24,12 +23,6 @@ logger = logging.getLogger(__name__)
 # Pakistan Standard Time
 _PKT = timezone(timedelta(hours=5))
 
-# Redis key pattern for outage state
-_STATE_KEY = "outage_state:{site_id}"
-_STATE_TTL  = 700      # 10 minutes + buffer — refreshed every poll cycle
-
-# Thresholds
-_GRID_ZERO_THRESHOLD_W = 10     # below this is considered "no grid" (noise filter)
 _MIN_OUTAGE_MINUTES    = 2      # ignore flickers shorter than this
 
 
@@ -38,8 +31,7 @@ class OutageDetectionService:
     Detects and records grid outage events from live telemetry.
 
     Designed to run as a periodic background task.  It is stateless between
-    calls — all transient state is stored in Redis so the scheduler can be
-    restarted without losing open outage records.
+    calls: an outage is open while its row has no end.
     """
 
     def __init__(
@@ -87,73 +79,46 @@ class OutageDetectionService:
         device_serials: List[str],
     ) -> None:
         """Detect grid state for a site and write events to DB."""
-        grid_on, primary_serial = await self._detect_grid_state(device_serials)
-        state_key = _STATE_KEY.format(site_id=site_id)
-
-        redis = None
-        try:
-            from ...infrastructure.cache.redis_manager import RedisManager
-            redis = await RedisManager.get_client()
-            current_state = await redis.get(state_key)
-        except Exception:
-            current_state = None
-
-        if redis is None:
-            # Redis unavailable — skip state tracking to avoid false outage events
+        grid_on, serial = await self._detect_grid_state(device_serials)
+        if grid_on is None:
             return
-
+        active = await self._active_outage(site_id)
         now = datetime.now(timezone.utc)
-
-        if grid_on:
-            # Grid is UP
-            if current_state and current_state.startswith("active:"):
-                # Outage just ended — close it
-                await self._close_outage(state_key, current_state, now, redis)
-                logger.info("[outage] site=%s grid RESTORED at %s UTC", site_id, now.isoformat())
-            else:
-                # Normal — grid was already up
-                await redis.setex(state_key, _STATE_TTL, "grid_up")
-        else:
-            # Grid is DOWN
-            if not current_state or current_state == "grid_up":
-                # New outage starting
-                outage_id = await self._open_outage(
-                    site_id, primary_serial, now
-                )
-                state_val = f"active:{outage_id}:{now.isoformat()}"
-                await redis.setex(state_key, _STATE_TTL, state_val)
-                logger.info(
-                    "[outage] site=%s grid DOWN — new outage %s started at %s UTC",
-                    site_id, outage_id, now.isoformat(),
-                )
-            else:
-                # Outage already active — just refresh TTL
-                await redis.setex(state_key, _STATE_TTL, current_state)
+        if grid_on and active:
+            await self._close_outage(active, now)
+            logger.info("[outage] site=%s grid RESTORED at %s UTC", site_id, now.isoformat())
+        elif not grid_on and not active:
+            outage_id = await self._open_outage(site_id, serial, now)
+            logger.info("[outage] site=%s grid DOWN — new outage %s started at %s UTC",
+                        site_id, outage_id, now.isoformat())
 
     async def _detect_grid_state(
         self,
         device_serials: List[str],
-    ) -> tuple[bool, Optional[str]]:
+    ) -> tuple[Optional[bool], Optional[str]]:
         """
-        Return (grid_is_on, primary_serial) from telemetry.
+        Return (grid_is_on, serial of the inverter that says so).
 
-        Uses the first device with valid telemetry.
-        Grid is considered ON if |grid_power_w| > threshold.
+        The grid is on when any inverter sees it, and None when no inverter tells.
         """
+        without_grid = None
         for serial in device_serials:
             telemetry = await self._cache.get_telemetry(serial)
-            if not telemetry:
+            if not telemetry or telemetry.get("device_type") != "inverter":
                 continue
+            connected = telemetry.get("status", {}).get("grid_connected")
+            if connected:
+                return True, serial
+            if connected is False:
+                without_grid = without_grid or serial
+        return (False, without_grid) if without_grid else (None, None)
 
-            power = telemetry.get("power", {})
-            grid_w = float(power.get("grid_w", 0) or 0)
-
-            # Grid is up if there is measurable grid power (import or export)
-            grid_on = abs(grid_w) > _GRID_ZERO_THRESHOLD_W
-            return grid_on, serial
-
-        # No telemetry available — assume grid is up to avoid false positives
-        return True, None
+    async def _active_outage(self, site_id: UUID):
+        async with self._session_factory() as session:
+            from ...infrastructure.database.repositories.ai_repository import (
+                SQLAlchemyGridOutageRepository,
+            )
+            return await SQLAlchemyGridOutageRepository(session).get_active_outage(site_id)
 
     async def _open_outage(
         self,
@@ -163,7 +128,6 @@ class OutageDetectionService:
     ) -> str:
         """Insert a new outage row and return the outage UUID string."""
         from ...domain.entities.ai_entities import GridOutage
-        from ...infrastructure.database.unit_of_work import SQLAlchemyUnitOfWork
 
         now_pkt = started_at.astimezone(_PKT)
         outage = GridOutage(
@@ -186,50 +150,18 @@ class OutageDetectionService:
             await session.commit()
             return str(saved.id)
 
-    async def _close_outage(
-        self,
-        state_key: str,
-        state_val: str,
-        ended_at: datetime,
-        redis,
-    ) -> None:
+    async def _close_outage(self, outage, ended_at: datetime) -> None:
         """
         Update an existing outage row with its end time and duration.
 
         Ignores outages shorter than _MIN_OUTAGE_MINUTES (flickering).
         """
-        try:
-            # state_val format: "active:{uuid}:{iso_start}"
-            parts = state_val.split(":", 2)
-            outage_id = UUID(parts[1])
-            started_at = datetime.fromisoformat(parts[2])
-        except (IndexError, ValueError) as exc:
-            logger.warning("[outage] Could not parse state_val %r: %s", state_val, exc)
-            await redis.setex(state_key, _STATE_TTL, "grid_up")
-            return
-
-        duration_min = int((ended_at - started_at).total_seconds() / 60)
-        if duration_min < _MIN_OUTAGE_MINUTES:
-            # Flicker — delete the outage row
-            logger.debug("[outage] Ignoring %dmin flicker (outage %s)", duration_min, outage_id)
-            await self._delete_outage(outage_id)
+        outage.close(ended_at)
+        if outage.duration_minutes < _MIN_OUTAGE_MINUTES:
+            logger.debug("[outage] Ignoring %dmin flicker (outage %s)", outage.duration_minutes, outage.id)
+            await self._delete_outage(outage.id)
         else:
-            from ...domain.entities.ai_entities import GridOutage
-            # Build a minimal domain object to carry the closing data
-            now_pkt = ended_at.astimezone(_PKT)
-            dummy = GridOutage(
-                id=outage_id,
-                site_id=uuid4(),          # not used in update
-                started_at=started_at,
-                day_of_week=0, week_of_year=0, month_pkt=0,
-                started_hour_pkt=0,
-                ended_at=ended_at,
-                ended_hour_pkt=now_pkt.hour,
-                duration_minutes=duration_min,
-            )
-            await self._update_outage_end(dummy)
-
-        await redis.setex(state_key, _STATE_TTL, "grid_up")
+            await self._update_outage_end(outage)
 
     async def _update_outage_end(self, outage) -> None:
         async with self._session_factory() as session:

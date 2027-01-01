@@ -21,6 +21,7 @@ const routeLabels: Record<string, string> = {
   "profile": "Profile",
   "alerts": "Alert Center",
   "outages": "Outages",
+  "results": "Daily results",
   "savings": "Savings",
   "commissioning": "Commissioning",
   "claim": "Claim Device",

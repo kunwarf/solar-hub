@@ -240,6 +240,7 @@ export interface SiteConfiguration {
   grid_connection_type: GridConnectionType;
   net_metering_enabled: boolean;
   sanctioned_load_kw?: number | null;
+  minimum_demand_pct?: number | null;
   disco_provider: DiscoProvider;
   tariff_category: string;
 }
@@ -500,8 +501,8 @@ export interface Alert {
   status: AlertStatus;
   title: string;
   message: string;
-  metric_name: string;
-  metric_value: number;
+  metric_name: string | null;
+  metric_value: number | null;
   threshold: number;
   triggered_at: string;
   acknowledged_by?: string;

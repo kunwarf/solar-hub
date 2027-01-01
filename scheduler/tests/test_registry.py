@@ -29,7 +29,7 @@ def mock_scheduler():
 # ---------------------------------------------------------------------------
 
 def test_register_all_jobs_registers_every_job(mock_scheduler):
-    """register_all_jobs() should register exactly 4 jobs."""
+    """register_all_jobs() should register exactly 6 jobs."""
     with (
         patch("app.infrastructure.scheduler.billing_jobs.daily_billing_job", AsyncMock()),
         patch("app.infrastructure.scheduler.billing_jobs.cycle_settlement_check_job", AsyncMock()),
@@ -38,7 +38,7 @@ def test_register_all_jobs_registers_every_job(mock_scheduler):
         from scheduler.jobs.registry import register_all_jobs
         register_all_jobs(mock_scheduler, redis_url="redis://localhost/0")
 
-    assert mock_scheduler.add_job.call_count == 4
+    assert mock_scheduler.add_job.call_count == 6
 
 
 def test_daily_billing_job_registered_with_cron_trigger(mock_scheduler):

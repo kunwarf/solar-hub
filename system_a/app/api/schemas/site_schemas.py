@@ -36,6 +36,8 @@ class SiteConfigurationSchema(BaseModel):
     net_metering_enabled: bool = Field(default=False)
     sanctioned_load_kw: Optional[float] = Field(
         None, gt=0, description="Sanctioned load on the bill. Goals never export more than this")
+    minimum_demand_pct: Optional[float] = Field(
+        None, ge=0, le=100, description="Share of the sanctioned load that is billed as demand anyway. Empty: 25")
     disco_provider: Optional[str] = Field(None, description="DISCO provider (LESCO, FESCO, etc.)")
     tariff_category: Optional[str] = Field(None, description="Tariff category")
     reference_number: Optional[str] = Field(None, description="DISCO reference/account number")

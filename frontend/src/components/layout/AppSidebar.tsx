@@ -14,15 +14,18 @@ import {
   AlertTriangle,
   ZapOff,
   Activity,
+  CalendarCheck,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { useTheme } from "@/hooks/use-theme";
+import { useActiveAlertCount } from "@/hooks/useAlerts";
 
 const navItems = [
   { title: "Dashboard", url: "/", icon: LayoutDashboard },
   { title: "Devices", url: "/devices", icon: Cpu },
   { title: "Telemetry", url: "/telemetry", icon: Activity },
+  { title: "Daily results", url: "/results", icon: CalendarCheck },
   { title: "Outages", url: "/outages", icon: ZapOff },
   { title: "Alert Center", url: "/alerts", icon: AlertTriangle },
   { title: "Smart Scheduler", url: "/scheduler", icon: Brain },
@@ -33,6 +36,7 @@ export function AppSidebar() {
   const [collapsed, setCollapsed] = useState(false);
   const location = useLocation();
   const { theme, toggleTheme } = useTheme();
+  const alertCount = useActiveAlertCount();
 
   return (
     <motion.aside
@@ -84,6 +88,11 @@ export function AppSidebar() {
                 >
                   {item.title}
                 </motion.span>
+              )}
+              {item.url === "/alerts" && alertCount > 0 && !collapsed && (
+                <span className="ml-auto rounded-full bg-destructive px-1.5 text-xs text-destructive-foreground">
+                  {alertCount > 99 ? "99+" : alertCount}
+                </span>
               )}
               {isActive && !collapsed && (
                 <Zap className="w-3 h-3 ml-auto text-primary animate-pulse-glow" />

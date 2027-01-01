@@ -124,6 +124,17 @@ test('Voltronic: a suggestion only, and no selling', async ({ page, request }, i
     headers, data: { goal: 'self', changes: { set_output_priority: 'sbu' } },
   });
   expect(refused.status()).toBe(409);
+
+  // Choosing it starts the days of suggestions, and sends nothing
+  const other = (await (await request.get(`${API}/devices/${VOLTRONIC}/goal`, { headers })).json()).goal === 'care'
+    ? /Maximise self-sufficiency/ : /Make the battery last/;
+  await panel(page).getByRole('button', { name: other }).click();
+  await panel(page).getByRole('button', { name: 'Make this my goal' }).click();
+  await expect(page.getByText('This is your goal now')).toBeVisible();
+  await expect(panel(page).getByRole('button', { name: other })).toContainText('Your goal now');
+  await expect(panel(page).getByRole('button', { name: 'Make this my goal' })).toHaveCount(0);
+  await expect(panel(page).getByText(/Suggestions only, day \d+ of 14/)).toBeVisible();
+  await page.screenshot({ path: info.outputPath('chosen.png'), fullPage: true });
   expect(seen.sent).toEqual([]);
   expect(seen.errors).toEqual([]);
 });
@@ -145,6 +156,8 @@ test('Phone: a viewer sees the plan but cannot approve or release', async ({ pag
     const r = await request.post(`${API}/devices/${SENERGY}/goal/${path}`, { headers, data });
     expect(r.status(), path).toBe(403);
   }
+  const chosen = await request.put(`${API}/devices/${SENERGY}/goal`, { headers, data: { goal: 'self' } });
+  expect(chosen.status()).toBe(403);
 });
 
 test('The highest demand is shown and can be corrected from the bill', async ({ page, request }, info) => {

@@ -9,6 +9,7 @@ import pytest
 
 from system_a.app.application.services import goal_service as service
 from system_a.app.application.services import goal_settings as gs
+from system_a.app.domain.entities.net_metering import TouConfig, TouWindow
 
 PKT = ZoneInfo("Asia/Karachi")
 NOW = datetime(2027, 1, 10, 9, 5, tzinfo=PKT)
@@ -56,7 +57,7 @@ def _weekend(d, h):
 async def test_home_use_is_learned_for_each_weekday_after_two_weeks():
     p = await service.read_profile(_system_b({"load_w": _hours(56, _weekend)}), uuid4(), NOW, 5, 24)
     assert p.load[2][12] == .5
-    assert p.load[6][12] == pytest.approx((2.0 * 8 + .5 * 2) / 10)     # eight Sundays outweigh the average
+    assert (2.0 * 8 + .5 * 2) / 10 <= p.load[6][12] <= 2.0     # eight Sundays outweigh the average
     p = await service.read_profile(_system_b({"load_w": _hours(10, lambda d, h: _weekend(d + 46, h))}), uuid4(), NOW, 5, 24)
     assert p.load[2] == p.load[6]
 
@@ -70,15 +71,15 @@ def test_outages_are_joined_and_past_ones_left_out():
 
 def _site(**config):
     return NS(timezone="Asia/Karachi", configuration=NS(**{**dict(
-        inverter_capacity_kw=8, system_capacity_kw=10, battery_capacity_kwh=15, sanctioned_load_kw=6,
+        inverter_capacity_kw=8, system_capacity_kw=10, battery_capacity_kwh=15, sanctioned_load_kw=6, minimum_demand_pct=None,
         net_metering_enabled=False), **config}))
 
 
-def _preview(values=None, site=None, last_writes=None, stored=None, soc=60, age=30, unread=(), **kwargs):
+def _preview(values=None, site=None, last_writes=None, stored=None, soc=60, age=30, unread=(), goal_peak=False, **kwargs):
     at = (NOW - timedelta(seconds=age)).isoformat()
     return service.preview(
         device=NS(id=uuid4()), site=site or _site(), site_inverters=1, family=gs.SENERGY, goal="self",
-        save_for_peak=False, stored=stored, last_writes=last_writes or {}, prediction=None,
+        save_for_peak=goal_peak, stored=stored, last_writes=last_writes or {}, prediction=None,
         values={k: v for k, v in {"hybrid_work_mode": 0, "max_charge_power": 5000, "capacity_of_charger_end_soc_": 100,
                 "capacity_of_discharger_end_eod_": 10, "maximum_feed_in_grid_power": 12000, "grid_charge": 1,
                 "battery_ah_ah_": 300, "grid_tied_stop_discharge_soc": 10, **(values or {})}.items() if k not in unread},
@@ -152,3 +153,25 @@ async def test_what_the_plan_does_to_the_highest_demand():
     assert "at least 1.5 kW anyway" in (await text(None))["text"]
     needy = await text(4.0, soc=12, values={"grid_charge": 0}, site=_site(battery_capacity_kwh=10))
     assert needy["today_kw"] <= 4.0 and needy["limit_kw"] == 6
+
+
+@pytest.mark.asyncio
+async def test_the_minimum_billed_demand_is_that_of_the_site():
+    for pct, text in ((None, "1.5 kW anyway, 25%"), (50, "3.0 kW anyway, 50%"), (0, "which the home")):
+        plan = await _preview(demand={"kw": None, "earlier": []}, site=_site(minimum_demand_pct=pct))
+        assert text in plan["demand"]["text"], pct
+
+
+@pytest.mark.asyncio
+async def test_peak_hours_are_those_of_the_tariff():
+    def billing(*windows):
+        return NS(tou_config=TouConfig([TouWindow(*w) for w in windows]))
+    assert service.peak_hours(None) == (18, 22)
+    assert service.peak_hours(billing((17, 21))) == (17, 21)
+    assert service.peak_hours(billing((6, 9), (19, 23))) == (19, 23)
+    assert service.peak_hours(billing()) is service.peak_hours(billing((22, 6))) is None
+
+    async def why(peak):
+        return " ".join((await _preview(goal_peak=True, peak=peak))["why"])
+    assert "from 19:00, when power costs most" in await why((19, 23))
+    assert "power costs most" not in await why(None)

@@ -31,14 +31,18 @@ def _zone(site) -> ZoneInfo:
     return ZoneInfo(site.timezone or "Asia/Karachi")
 
 
-async def _billing(uow, site) -> BillingConfig:
-    """The billing settings of the site; without any, the usual billing day."""
+async def billing_settings(uow, site) -> Optional[BillingConfig]:
+    """The billing settings of the site, the same as the bills use."""
     session = uow._session
-    config = await BillingConfigResolver(
+    return await BillingConfigResolver(
         SQLAlchemyNetMeteringRepository(session), uow.sites,
         SQLAlchemyElectricityProviderRepository(session), SQLAlchemyProviderBillingScheduleRepository(session),
     ).resolve(site.id)
-    return config or BillingConfig(site_id=site.id)
+
+
+async def _billing(uow, site) -> BillingConfig:
+    """Without any settings, the usual billing day."""
+    return await billing_settings(uow, site) or BillingConfig(site_id=site.id)
 
 
 async def measure(uow, system_b: SystemBClient, site, now: Optional[datetime] = None) -> date:

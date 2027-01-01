@@ -5,14 +5,16 @@
  * The settings a plan needs are read only once a goal is opened.
  */
 import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { BatteryCharging, Check, PlugZap, ShieldAlert, ShieldCheck, Sun, Upload, ZapOff, type LucideIcon } from "lucide-react";
 import { deviceCommandsService } from "@/api";
-import type { GoalId, GoalPlan } from "@/api/services/device-commands.service";
+import type { GoalId, GoalPlan, TodayId } from "@/api/services/device-commands.service";
 import type { UseDeviceSettingsV2Return } from "@/hooks/useDeviceSettingsV2";
 import type { DeviceProfile } from "./profiles/types";
 import { Button, UnreadNotice } from "./primitives";
+import { AutomaticPlanning, JustForToday, TODAY } from "./Automation";
 import { ReviewDialog } from "./ReviewDialog";
 import { HighestDemand, UsualDay } from "./PlanBackground";
 import { describeFailure } from "./describeFailure";
@@ -60,7 +62,7 @@ export function GoalPanel({
     queryFn: () => deviceCommandsService.getGoal(deviceId),
     retry: false,
   });
-  const [open, setOpen] = useState<{ goal: GoalId; peak: boolean } | null>(null);
+  const [open, setOpen] = useState<{ goal: GoalId; peak: boolean; today?: TodayId } | null>(null);
   const [approving, setApproving] = useState(false);
   const [sending, setSending] = useState(false);
 
@@ -79,7 +81,7 @@ export function GoalPanel({
 
   const plan = useQuery({
     queryKey: ["inverter-goal-plan", deviceId, open, current],
-    queryFn: () => deviceCommandsService.previewGoal(deviceId, open!.goal, open!.peak, current),
+    queryFn: () => deviceCommandsService.previewGoal(deviceId, open!.goal, open!.peak, current, open!.today),
     enabled: !!open && complete && !reading && !sending,
     retry: false,
     refetchOnWindowFocus: false,
@@ -87,8 +89,11 @@ export function GoalPanel({
 
   // Not an inverter this is made for, or an older server: show the rest as usual.
   if (!state.data) return null;
-  const { goal: active, goals, can_send: canSend, day, suggestion_days: days } = state.data;
+  const { goal: active, goals, can_send: canSend, day, suggestion_days: days, peak_hours: peakHours = [18, 22] } = state.data;
   const choose = (goal: GoalId, peak = goal === active && state.data.save_for_peak) => setOpen({ goal, peak });
+  const automatic = !!state.data.automatic;
+  const today = state.data.today ?? null;
+  const lookAt = (id: TodayId) => active && setOpen({ goal: active, peak: state.data.save_for_peak, today: id });
 
   const p = open ? plan.data : undefined;
   const { toSend, held } = sendable(p?.changes ?? [], hook.lockedKeys);
@@ -99,6 +104,7 @@ export function GoalPanel({
     const previous = Object.fromEntries(Object.keys(toSend).map((k) => [k, hook.settings[k]]));
     try {
       await hook.update(toSend, () => deviceCommandsService.approveGoal(deviceId, shown, toSend, previous));
+      if (shown.today) setOpen(null);
       toast.success("The plan is on the inverter", { description: `${settings(Object.keys(toSend).length)} saved and checked.` });
     } catch (e) {
       toast.error("Not everything was saved", {
@@ -110,6 +116,41 @@ export function GoalPanel({
       void state.refetch();
       onSaved();
     }
+  };
+
+  const makeMine = async ({ goal, peak }: { goal: GoalId; peak: boolean }) => {
+    setSending(true);
+    try {
+      await deviceCommandsService.chooseGoal(deviceId, goal, peak);
+      await state.refetch();
+      toast.success("This is your goal now", { description: "Nothing was sent to the inverter." });
+    } catch {
+      toast.error("Your goal could not be saved. Try again.");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const change = async (what: () => Promise<void>, title: string, description: string) => {
+    setSending(true);
+    try {
+      await what();
+      await state.refetch();
+      toast.success(title, { description });
+    } catch (e) {
+      toast.error(planError(e, "This was not saved. Try again."));
+    } finally {
+      setSending(false);
+    }
+  };
+  const soon = "The inverter gets the change within about 2 minutes.";
+  const setToday = (id: TodayId | null) => {
+    setOpen(null);
+    void change(
+      () => deviceCommandsService.setToday(deviceId, id),
+      id ? `${TODAY[id]}, until 06:00` : "Back to your goal",
+      id === "pause" ? "Nothing is sent until then." : soon,
+    );
   };
 
   const release = async (group: string) => {
@@ -133,13 +174,16 @@ export function GoalPanel({
     >
       <div className="flex flex-wrap items-baseline justify-between gap-x-3">
         <h2 className="text-[16px] font-semibold">Your goal</h2>
-        {active && day !== null && day <= days && (
+        {active && !automatic && day !== null && day <= days && (
           <span className={`text-[13px] ${MUTED}`}>Suggestions only, day {day} of {days}</span>
         )}
       </div>
       <p className={`-mt-3 text-[13.5px] ${MUTED}`}>
-        Pick one to see today's plan. Every goal keeps the home ready for an outage first. Nothing is sent until you
-        approve it.
+        Pick one to see today's plan. Every goal keeps the home ready for an outage first.
+        {automatic ? " Automatic is on, so the plan of your goal is sent by itself." : " Nothing is sent until you approve it."}{" "}
+        <Link to={`/results?device=${deviceId}`} className="font-medium text-blue-700 dark:text-blue-400 underline underline-offset-2">
+          See the daily results
+        </Link>
       </p>
 
       <div className="grid gap-2 md:grid-cols-3">
@@ -174,7 +218,18 @@ export function GoalPanel({
         })}
       </div>
 
-      {open?.goal === "self" && profile.id !== "voltronic" && (
+      {active && canSend && !readOnly && (
+        <JustForToday
+          today={today}
+          looking={open?.today}
+          automatic={automatic}
+          busy={sending}
+          onChoose={(id) => (automatic ? setToday(id) : lookAt(id))}
+          onEnd={() => setToday(null)}
+        />
+      )}
+
+      {open?.goal === "self" && !open.today && profile.id !== "voltronic" && peakHours && (
         <label className="flex items-start gap-2.5 text-[13.5px]">
           <input
             type="checkbox"
@@ -186,7 +241,7 @@ export function GoalPanel({
           <span>
             <span className="font-medium">Save spare battery for peak hours</span>
             <span className={`block text-[13px] ${MUTED}`}>
-              18:00 to 22:00, when power costs most. The grid never charges the battery just to save money.
+              {peakHours[0]}:00 to {peakHours[1]}:00, when power costs most. The grid never charges the battery just to save money.
             </span>
           </span>
         </label>
@@ -213,29 +268,55 @@ export function GoalPanel({
             onCorrect={correct}
           >
             {readOnly ? null : !canSend ? (
-              <p className="rounded-xl bg-zinc-100 dark:bg-zinc-800 px-4 py-3 text-[13.5px]">
-                This plan is a suggestion only. Sending it opens after a supervised test on an inverter of this type.
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-zinc-100 dark:bg-zinc-800 px-4 py-3 text-[13.5px]">
+                <p>
+                  This plan is a suggestion only. Sending it opens after a supervised test on an inverter of this type.
+                </p>
+                {(active !== open.goal || state.data.save_for_peak !== open.peak) && (
+                  <Button onClick={() => void makeMine(open)} pending={sending}>Make this my goal</Button>
+                )}
+              </div>
             ) : Object.keys(toSend).length === 0 ? (
               <p className="rounded-xl bg-zinc-100 dark:bg-zinc-800 px-4 py-3 text-[13.5px]">
-                {held.length ? "The rest of this plan cannot be sent yet." : "The inverter already holds this plan. Nothing needs to be sent."}
+                {held.length ? "The rest of this plan cannot be sent yet." : open.today ? "The inverter already does this. Nothing needs to be sent." : "The inverter already holds this plan. Nothing needs to be sent."}
               </p>
             ) : (
               <div className="flex flex-wrap items-center gap-3">
-                <Button onClick={() => setApproving(true)} pending={sending}>Approve today's plan</Button>
-                <Button variant="ghost" onClick={() => setOpen(null)} disabled={sending}>Not today</Button>
+                <Button onClick={() => setApproving(true)} pending={sending}>
+                  {open.today ? "Use this for today" : "Approve today's plan"}
+                </Button>
+                {open.today ? (
+                  <Button variant="ghost" onClick={() => choose(open.goal)} disabled={sending}>
+                    Undo, and look at today's plan again
+                  </Button>
+                ) : active && !automatic ? (
+                  <Button variant="ghost" onClick={() => lookAt("safe")} disabled={sending}>Not today</Button>
+                ) : (
+                  <Button variant="ghost" onClick={() => setOpen(null)} disabled={sending}>Close</Button>
+                )}
               </div>
             )}
           </PlanView>
         )
       )}
 
+      {active && <AutomaticPlanning
+        state={state.data}
+        readOnly={readOnly}
+        busy={sending}
+        onChange={(on) => void change(
+          () => deviceCommandsService.setAutomatic(deviceId, on),
+          on ? "Automatic is on" : "Back to suggestions",
+          on ? "The plan for today is sent within about 2 minutes." : "Nothing is sent without your approval.",
+        )}
+      />}
+
       {approving && p && (
         <ReviewDialog
           profile={profile}
           changes={toSend}
           saved={hook.settings}
-          intro={`Goal: ${p.goal_name}.`}
+          intro={p.today ? `Just for today: ${TODAY[p.today]}. It ends by itself at 06:00.` : `Goal: ${p.goal_name}.`}
           onCancel={() => setApproving(false)}
           onConfirm={() => void approve(p)}
         />
@@ -256,9 +337,9 @@ export function sendable(changes: GoalPlan["changes"], locked: Set<string>) {
   };
 }
 
-function planError(e: unknown): string {
+function planError(e: unknown, otherwise = "The plan could not be made."): string {
   const detail = (e as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
-  return typeof detail === "string" ? detail : "The plan could not be made.";
+  return typeof detail === "string" ? detail : otherwise;
 }
 
 function PlanView({
@@ -294,6 +375,7 @@ function PlanView({
         <p className={`flex items-center gap-1.5 text-[13.5px] font-semibold ${level.tone}`}>
           <level.icon className="w-4 h-4" aria-hidden /> {level.word}
         </p>
+        {plan.today && <p className="mt-1 text-[13.5px] font-medium">Just for today: {TODAY[plan.today]}</p>}
         <h3 className="mt-1 text-[18px] font-semibold leading-snug">{plan.headline}</h3>
         <p className={`mt-1 text-[13.5px] ${MUTED}`}>
           Battery {Math.round(plan.battery_soc)}%.

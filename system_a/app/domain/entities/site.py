@@ -85,6 +85,7 @@ class SiteConfiguration:
     net_metering_enabled: bool = False
     net_metering_capacity_kw: Optional[Decimal] = None
     sanctioned_load_kw: Optional[Decimal] = None
+    minimum_demand_pct: Optional[Decimal] = None     # of the sanctioned load, billed as demand anyway; None: 25
 
     # DISCO (Distribution Company) details
     disco_provider: Optional[DiscoProvider] = None
@@ -167,6 +168,7 @@ class SiteConfiguration:
             'net_metering_enabled': self.net_metering_enabled,
             'net_metering_capacity_kw': float(self.net_metering_capacity_kw) if self.net_metering_capacity_kw else None,
             'sanctioned_load_kw': float(self.sanctioned_load_kw) if self.sanctioned_load_kw else None,
+            'minimum_demand_pct': float(self.minimum_demand_pct) if self.minimum_demand_pct is not None else None,
             'disco_provider': self.disco_provider.value if self.disco_provider else None,
             'tariff_category': self.tariff_category,
             'consumer_reference': self.consumer_reference,
@@ -201,6 +203,7 @@ class SiteConfiguration:
             net_metering_enabled=data.get('net_metering_enabled', False),
             net_metering_capacity_kw=Decimal(str(data['net_metering_capacity_kw'])) if data.get('net_metering_capacity_kw') else None,
             sanctioned_load_kw=Decimal(str(data['sanctioned_load_kw'])) if data.get('sanctioned_load_kw') else None,
+            minimum_demand_pct=Decimal(str(data['minimum_demand_pct'])) if data.get('minimum_demand_pct') is not None else None,
             disco_provider=DiscoProvider(data['disco_provider']) if data.get('disco_provider') else None,
             tariff_category=data.get('tariff_category'),
             consumer_reference=data.get('consumer_reference'),

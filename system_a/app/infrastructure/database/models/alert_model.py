@@ -30,6 +30,11 @@ from ....domain.entities.alert import (
 )
 
 
+def _values(enum) -> List[str]:
+    """The database stores the values (active), not the Python names (ACTIVE)."""
+    return [member.value for member in enum]
+
+
 class AlertRuleModel(BaseModel):
     """SQLAlchemy model for alert rules."""
 
@@ -55,7 +60,7 @@ class AlertRuleModel(BaseModel):
     condition: Mapped[dict] = mapped_column(JSONB, nullable=False)
 
     severity: Mapped[AlertSeverity] = mapped_column(
-        SQLEnum(AlertSeverity, name="alert_severity"),
+        SQLEnum(AlertSeverity, name="alert_severity", values_callable=_values),
         default=AlertSeverity.WARNING,
         nullable=False,
     )
@@ -210,12 +215,12 @@ class AlertModel(BaseModel):
     )
 
     severity: Mapped[AlertSeverity] = mapped_column(
-        SQLEnum(AlertSeverity, name="alert_severity", create_type=False),
+        SQLEnum(AlertSeverity, name="alert_severity", create_type=False, values_callable=_values),
         default=AlertSeverity.WARNING,
         nullable=False,
     )
     status: Mapped[AlertStatus] = mapped_column(
-        SQLEnum(AlertStatus, name="alert_status"),
+        SQLEnum(AlertStatus, name="alert_status", values_callable=_values),
         default=AlertStatus.ACTIVE,
         nullable=False,
         index=True,

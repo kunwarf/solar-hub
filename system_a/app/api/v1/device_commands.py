@@ -18,6 +18,7 @@ from ..dependencies import (
     get_system_b_client_instance,
 )
 from ...application.interfaces.unit_of_work import UnitOfWork
+from ...application.services.settings_commands import send_update
 from ...domain.entities.user import User
 from ...infrastructure.external.system_b_client import SystemBClient, SystemBClientError
 
@@ -353,22 +354,9 @@ async def send_settings(
     a goal adds its name (goal) and the reason, which the history shows.
     """
     try:
-        command_response = await system_b_client.send_command(
-            device_id=device.id,
-            site_id=device.site_id,
-            command_type="update_settings",
-            command_params={
-                "settings": settings,
-                "apply_immediately": apply_immediately,
-                "updated_by": str(current_user.id),
-                "updated_by_email": str(current_user.email),
-                "source": source,
-                **origin,
-            },
-            device_serial=device.serial_number,  # Pass serial for direct lookup in System B
-            priority=4,  # Lower runs first: saves go before reads (7)
-            expires_in_minutes=10,
-        )
+        command_response = await send_update(
+            system_b_client, device, settings, current_user,
+            source=source, apply_immediately=apply_immediately, **origin)
 
         return UpdateSettingsResponse(
             command_id=command_response.get("id", ""),
