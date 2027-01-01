@@ -5,7 +5,7 @@ from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String
+from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, String
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -39,6 +39,12 @@ class InverterGoalModel(Base):
     today_restore: Mapped[Dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     # After a failed read, the inverter is left alone until then
     retry_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Inverters on one battery are planned together. The first of them holds the goal and the days
+    # of all; the others point to it, and only keep their own baseline, released and today_restore.
+    shares_with: Mapped[Optional[UUID]] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("devices.id", ondelete="SET NULL"), nullable=True)
+    battery_kwh: Mapped[Optional[float]] = mapped_column(Float, nullable=True)     # size of the shared battery
 
     def today_now(self, now: datetime) -> Optional[str]:
         return self.today if self.today and self.today_until and now < self.today_until else None

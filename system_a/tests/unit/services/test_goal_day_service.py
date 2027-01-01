@@ -45,18 +45,23 @@ class Home:
         self.rows, self.log, self.saves, self.outages, self.writes = {}, [], [], [], []
         self.soc, self.demand, self.reads, self.plan, self.failing = 60, 0.5, 0, None, set()
         self.can_manage = True
+        self.others, self.silent, self.refuses = [], set(), set()       # more inverters on the battery
+        self.more_held = {}
         self.held = {"max_charge_power": 5000, "grid_charge": 0, "charge_power_1": 5, "maximum_grid_charge_power": 3000}
-        self.answers = True
+        self.answers, self.saved_to, self.measured = True, [], {}
 
         async def read(system_b, device, keys):
             self.reads += 1
-            return {"values": dict(self.held), "read_only": ["charge_power_1"]} if self.answers else None
+            held = self.more_held.get(device.id, self.held)
+            ok = self.answers and device.id not in self.silent
+            return {"values": dict(held), "read_only": ["charge_power_1"]} if ok else None
 
         async def save(system_b, device, settings, user, **origin):
             self.saves.append((settings, origin))
-            saved = {k: v for k, v in settings.items() if k not in self.failing}
-            self.held.update(saved)
-            return {"saved": saved, "failed": {k: "no" for k in settings if k in self.failing}}
+            self.saved_to.append(device.id)
+            saved = {k: v for k, v in settings.items() if k not in self.failing and device.id not in self.refuses}
+            self.more_held.get(device.id, self.held).update(saved)
+            return {"saved": saved, "failed": {k: "no" for k in settings if k not in saved}}
 
         async def make(*args, **kwargs):
             if self.plan is GoalError:
@@ -73,14 +78,18 @@ class Home:
     async def at(self, hours):
         now = SIX + timedelta(hours=hours - 6)
         goals = MagicMock()
-        goals.get = AsyncMock(return_value=self.stored)
+        goals.get = AsyncMock(side_effect=lambda i: next((o for o in self.others if o.device_id == i), self.stored))
+        goals.others = AsyncMock(return_value=self.others)
         goals.day = AsyncMock(side_effect=lambda i, d: self.rows.get(d))
         goals.add = lambda row: self.rows.__setitem__(row.day, row) if hasattr(row, "day") else setattr(self, "stored", row)
         goals.unfinished = AsyncMock(side_effect=lambda i, before: [r for d, r in self.rows.items() if d < before and not r.result])
         goals.log = AsyncMock(side_effect=lambda i, d, t, text, kind="info": self.log.append((d, kind, text)))
         uow = MagicMock(commit=AsyncMock(), inverter_goals=goals)
         uow._session.refresh = AsyncMock()
-        uow.devices.get_by_id = AsyncMock(return_value=self.device)
+        uow.devices.get_by_id = AsyncMock(
+            side_effect=lambda i: self.device if i == self.device.id else NS(
+                id=i, name=f"Number {i.int}", serial_number=f"SN{i.int}", manufacturer=self.device.manufacturer,
+                site_id=self.device.site_id, organization_id=self.device.organization_id))
         uow.sites.get_by_id = AsyncMock(return_value=NS(id=self.device.site_id, timezone="Asia/Karachi"))
         uow.users.get_by_id = AsyncMock(return_value=self.person)
         uow.organizations.get_by_id = AsyncMock(return_value=NS(can_manage_devices=lambda i: self.can_manage))
@@ -88,7 +97,7 @@ class Home:
             return_value=next((o for o in self.outages if o.ended_at is None), None))
         uow.grid_outages.get_recent = AsyncMock(return_value=[o for o in self.outages if o.ended_at])
         start = SIX
-        real = {"load_w": 1000, "pv_total_w": 1500, "grid_w": 100, "battery_soc_pct": 55}
+        real = {"load_w": 1000, "pv_total_w": 1500, "grid_w": 100, "battery_soc_pct": 55, **self.measured}
         system_b = MagicMock(
             get_import_demand=AsyncMock(return_value={"demand_kw": self.demand}),
             get_setting_changes=AsyncMock(return_value={"last_writes": self.writes}),
@@ -213,6 +222,7 @@ async def test_charging_is_slowed_before_the_bill_goes_up(home):
     h = home()
     row = await h.at(6)
     row.latest["setup"]["windows"] = [[6, 18, 80, 3000]]
+    row.settings["values"]["grid_charge"] = 1
     h.saves.clear()
     await h.at(7)
     assert h.saves == []
@@ -300,3 +310,135 @@ async def test_an_inverter_that_cannot_be_planned_is_left_alone(home):
     h.plan = GoalError
     assert await h.at(6) is None
     assert h.stored.retry_at and h.saves == []
+
+
+# ---- several inverters on one battery
+
+def share(h, *numbers):
+    """More inverters on the battery of ``h``, and a plan with a part for each."""
+    h.others = [InverterGoalModel(device_id=UUID(int=n), shares_with=h.device.id, save_for_peak=False, baseline={},
+                                  released={}, today_restore={}, updated_at=SIX) for n in numbers]
+    h.more_held = {UUID(int=n): dict(h.held) for n in numbers}
+    ids = [h.device.id, *(o.device_id for o in h.others)]
+    h.stored.battery_kwh = 30.0
+    h.plan = plan_of(changes=[
+        {"group": "charge_power", "text": "Slower.", "by": "goal", "settings": {"max_charge_power": 2000}, "inverters": [
+            {"device_id": str(i), "name": "x", "settings": {"max_charge_power": 2000 - 100 * n}} for n, i in enumerate(ids)]}])
+    h.plan["expected"].update(inverters=[str(i) for i in ids], battery_set=30.0)
+    return ids
+
+
+@pytest.mark.asyncio
+async def test_all_inverters_on_a_battery_get_their_part(home):
+    h = home()
+    ids = share(h, 5, 6)
+    row = await h.at(6)
+    assert (h.reads, h.saved_to, row.how) == (3, ids, "automatic")
+    assert [s["max_charge_power"] for s, _ in h.saves] == [2000, 1900, 1800]
+    assert h.stored.baseline == {"max_charge_power": 5000} == h.others[1].baseline
+    assert row.writes == {"max_charge_power": 1, f"{ids[1]}:max_charge_power": 1, f"{ids[2]}:max_charge_power": 1}
+    assert row.settings["others"][str(ids[2])]["values"]["max_charge_power"] == 1800
+    assert h.said("Sent to the inverters and checked")
+    await h.at(7)
+    assert len(h.saves) == 3                            # nothing twice
+
+
+@pytest.mark.asyncio
+async def test_when_one_inverter_does_not_answer_nothing_is_sent(home):
+    h = home()
+    share(h, 5, 6)
+    h.silent = {UUID(int=6)}
+    assert await h.at(6) is None and h.saves == []
+    h.silent = set()
+    await h.at(6.2)
+    assert h.saves == []                                # waits 30 minutes
+    await h.at(6.6)
+    assert len(h.saves) == 3
+
+
+@pytest.mark.asyncio
+async def test_when_one_refuses_its_part_the_next_gets_nothing(home):
+    h = home()
+    ids = share(h, 5, 6)
+    h.refuses = {ids[1]}
+    await h.at(6)
+    assert h.saved_to == ids[:2] and h.said("Number 5 did not take its part") and h.said("Only a part of this was sent")
+    h.refuses = set()
+    await h.at(6.6)
+    assert h.saved_to[2:] == ids                        # tried again for all
+
+
+@pytest.mark.asyncio
+async def test_an_inverter_on_the_battery_of_another_has_no_day_of_its_own(home):
+    h = home()
+    h.stored.shares_with = UUID(int=9)
+    assert await h.at(6) is None and h.reads == 0
+
+
+@pytest.mark.asyncio
+async def test_sharing_a_battery_makes_a_new_plan_of_the_same_day(home):
+    h = home(automatic=False)
+    row = await h.at(6)
+    assert "inverters" not in row.plan and h.reads == 1
+    ids = share(h, 5)
+    row = await h.at(6.1)
+    assert row.plan["inverters"] == [str(i) for i in ids] and h.reads == 3 and h.saves == []
+    assert h.said("The inverters on this battery changed")
+    await h.at(6.5)
+    assert row.updates == 1
+    h.stored.battery_kwh = 20.0                         # the size was corrected
+    await h.at(6.6)
+    assert row.updates == 2
+
+
+@pytest.mark.asyncio
+async def test_every_inverter_takes_back_its_own_settings_after_today(home):
+    h = home(automatic=False)
+    ids = share(h, 5)
+    await h.at(6)
+    h.stored.today_restore, h.others[0].today_restore = {"max_charge_power": 5000}, {"max_charge_power": 4000}
+    h.writes = [{"key": "max_charge_power", "value": 1000, "at": SIX.isoformat(), "confirmed": True, "params": {"source": "goal"}}]
+    await h.at(7)
+    assert h.saved_to == ids and [s["max_charge_power"] for s, _ in h.saves] == [5000, 4000]
+    assert h.stored.today_restore == h.others[0].today_restore == {}
+
+
+@pytest.mark.asyncio
+async def test_the_day_of_a_shared_battery_adds_its_inverters(home):
+    h = home(automatic=False)
+    share(h, 5)
+    h.measured = {"battery_w": 0}
+    row = await h.at(6)
+    await h.at(30.6)
+    # load: sun 1.5 + grid 0.1, more than the 1.0 that is shown, and twice
+    assert (row.result["load"][0], row.result["pv"][0], row.result["grid"][0], row.result["soc"][0]) == (3.2, 3.0, .2, 55)
+
+
+@pytest.mark.asyncio
+async def test_a_partly_failed_save_is_tried_again(home):
+    h = home()
+    h.plan = plan_of(changes=[{"group": "charge_power", "text": "Slower.", "by": "goal", "settings": {"max_charge_power": 2000}},
+                              {"group": "x", "text": "More.", "by": "goal", "settings": {"grid_charge": 1}}])
+    h.failing = {"grid_charge"}
+    row = await h.at(6)
+    assert row.how == "automatic" and h.said("1 of 2 settings were not saved")
+    h.failing = set()
+    await h.at(6.3)
+    assert len(h.saves) == 1
+    await h.at(6.55)
+    assert len(h.saves) == 2 and h.said("Not everything was saved before")
+
+
+@pytest.mark.asyncio
+async def test_grid_charging_of_all_inverters_is_slowed_together(home):
+    h = home()
+    ids = share(h, 5, 6)
+    row = await h.at(6)
+    row.latest["setup"]["windows"] = [[6, 18, 80, 6000]]
+    row.settings["values"].update(grid_charge=1, maximum_grid_charge_power=4000)
+    row.settings["others"][str(ids[1])]["values"].update(grid_charge=1, maximum_grid_charge_power=2000)
+    h.saves.clear(), h.saved_to.clear()
+    h.demand = 3.0                                     # 1 kW over, so 1.1 kW less of 6
+    await h.at(7.1)
+    assert h.saved_to == ids[:2]                       # the third does not charge from the grid
+    assert [s["maximum_grid_charge_power"] for s, _ in h.saves] == [3200, 1600]

@@ -140,3 +140,20 @@ def test_what_a_person_or_the_inverter_changed_is_left_alone():
 def test_families():
     assert [gs.family_of(m) for m in ("Powdrive", "Deye", "SENERGY", "Voltronic Axpert", "Pylontech", None)] == [
         gs.POWDRIVE, gs.POWDRIVE, gs.SENERGY, gs.VOLTRONIC, None, None]
+
+
+@pytest.mark.parametrize("total, weights", [(500, [1, 1, 1]), (6000, [10, 4, 2]), (100, [5, 5]), (0, [1, 2]), (12345, [3, 3, 1])])
+def test_a_split_adds_up_and_is_never_more_than_asked(total, weights):
+    parts = gs.split(total, weights)
+    assert sum(parts) == total // 100 * 100 and all(p % 100 == 0 and p >= 0 for p in parts)
+    assert parts == sorted(parts, reverse=True)
+
+
+def test_charging_times_of_several_inverters_add_up():
+    def one(a, b, watts):
+        return gs.Current("senergy", {
+            "grid_charge": 1, "time_based_control_enable": 1, "charge_start_time_1": a, "charge_end_time_1": b,
+            "charge_power_1": watts, "charger_end_soc_1": 80}, 50, 5000, fixed={"windows"})
+    fixed = gs.together([one(1000, 1400, 1000), one(1200, 1600, 2000)], 6)
+    assert [(w.start, w.end, w.watts) for w in fixed.windows if w.end <= 24] == [(10, 12, 1000), (12, 14, 3000), (14, 16, 2000)]
+    assert fixed.charge_w == 10000

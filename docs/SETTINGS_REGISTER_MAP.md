@@ -345,3 +345,19 @@ If the last 30 minutes of import pass the ceiling while the grid charges the bat
 **Going live:** migration `20261231_goal02` (one table, new columns with defaults), then restart System A and the scheduler, and build the website.
 
 **Not built:** timed grid charging for Voltronic from our server.
+
+## Several inverters on one battery (2027-01-01)
+
+Inverters on the same battery need one plan: planned one by one, the battery is counted more than once, and one inverter can sell what another keeps for an outage. A person says once which ones belong together and how big the battery is (`PUT /devices/{id}/shared-battery`, "Set up a shared battery" in the goal panel). Only inverters of the same type at the same site.
+
+- **Stored** in `inverter_goals`: the first inverter holds the goal, "just for today", automatic planning, the days and `battery_kwh`; the others point to it with `shares_with` and keep only their own earlier values. Every goal endpoint works with the id of any of them.
+- **Plan:** sun and home use of all added up (only hours that all of them have), one battery, the sanctioned load by the number of inverters. `goal_settings.together` joins what the plan has to accept, `parts_of` splits it: the same reserve, times and charge limit for all, and the power by how fast each may charge, in steps of 100 W that add up. Export is split by rated power.
+- **Set by a person** on one of them: that part is left alone on all.
+- **Sent to all or none:** nothing is planned or sent while one has not reported for 10 minutes or does not answer. Right before an approved plan is sent, each one is read once more, because one can drop out after the plan was shown. If one still refuses its part in automatic mode, the next ones get nothing new, and all are tried again after 30 minutes. All of them must be released (`GOAL_SEND_FAMILIES`, or every serial number in `GOAL_SEND_SERIALS`).
+- **Changing the group** clears the goal and starts the 14 days again; correcting only the size does not. Days from before do not appear in the results of the group.
+
+**Home use of Senergy.** An inverter can run a home without showing it on `load_w` or `total_load_w` (seen on both 2415 units in production). Therefore the use of each hour is at least sun + grid + battery. This needs the signs of the real readings: `grid_w` positive = import, `battery_w` positive = **discharge**, as the 7-day energy counters of 2027-01-01 show. The comment in the register map says the opposite. On the 2630, which shows its use, the sum was within 3%. It includes the losses of the inverter.
+
+**Going live:** migration `20270101_battery01` (two empty columns), then restart System A and the scheduler, and build the website.
+
+**Tests:** `test_shared_battery.py`, the last parts of `test_goal_service.py`, `test_goal_day_service.py` and `test_goal_settings.py`, and `frontend/e2e/shared-battery.spec.ts`.

@@ -31,6 +31,13 @@ export default function DailyResults() {
     enabled: !!id,
     refetchInterval: 120_000,
   });
+  const goal = useQuery({
+    queryKey: ["inverter-goal", id],
+    queryFn: () => deviceCommandsService.getGoal(id!),
+    enabled: !!id,
+    retry: false,
+  });
+  const shared = goal.data?.shared;
   const learned = useQuery({
     queryKey: ["goal-learned", id],
     queryFn: () => deviceCommandsService.getLearned(id!),
@@ -60,6 +67,12 @@ export default function DailyResults() {
             </Link>
           )}
         </div>
+        {shared && (
+          <p className="text-sm">
+            <span className="font-semibold">{shared.inverters.length} inverters share this battery</span>, so these are the
+            results of all of them together: {shared.inverters.map((i) => i.name).join(", ")}.
+          </p>
+        )}
         {inverters.isSuccess && !id ? (
           <p className={CARD}>There is no inverter yet. Add one under Devices.</p>
         ) : days.isError || inverters.isError ? (

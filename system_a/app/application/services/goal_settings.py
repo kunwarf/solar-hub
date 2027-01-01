@@ -5,7 +5,7 @@ The setting ids are those of register_maps/*.json and the Voltronic commands.
 A setting that is read-only there is still planned and shown; it is not sent.
 """
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -215,6 +215,57 @@ class Current:
         return keep, sorted(windows, key=lambda w: w.start)
 
 
+# ---- several inverters on one battery ------------------------------------------------
+
+def split(total: float, weights: List[float]) -> List[int]:
+    """A power in parts of 100 W that add up to it, by weight."""
+    steps, whole = int(total // 100), sum(weights) or 1
+    exact = [steps * w / whole for w in weights]
+    parts = [int(x + 1e-9) for x in exact]
+    for i in sorted(range(len(parts)), key=lambda i: parts[i] - exact[i])[:steps - sum(parts)]:
+        parts[i] += 1
+    return [100 * p for p in parts]
+
+
+def together(inverters: List[Current], start: float) -> Fixed:
+    """What one plan for all of them has to accept."""
+    each = [c.limits(start) for c in inverters]
+    if len(each) == 1:
+        return each[0]
+    windows = None
+    if each[0].windows is not None:
+        # Charging at the same time adds up
+        all_windows = [w for f in each for w in f.windows]
+        edges = sorted({t for w in all_windows for t in (w.start, w.end)})
+        windows = []
+        for a, b in zip(edges, edges[1:]):
+            now = [w for w in all_windows if w.start <= a and b <= w.end]
+            if now:
+                windows.append(Window(a, b, max(w.soc for w in now), sum(w.watts for w in now)))
+    return replace(
+        each[0],
+        floor=max(f.floor for f in each), charge_w=sum(f.charge_w for f in each),
+        charge_stop=min(f.charge_stop for f in each),
+        can_schedule=all(f.can_schedule for f in each),
+        first=None if each[0].first is None else any(f.first for f in each),
+        keep=None if each[0].keep is None else [max(level) for level in zip(*(f.keep for f in each))],
+        windows=windows)
+
+
+def parts_of(plan: Plan, inverters: List[Current]) -> List[Plan]:
+    """The part of each inverter: the same levels and times, and a share of the power."""
+    if len(inverters) == 1:
+        return [plan]
+    weights = [c.charge_w for c in inverters]
+    charge = split(plan.setup.charge_w, weights)
+    watts = [split(w.watts, weights) for w in plan.windows]
+    return [
+        replace(plan, setup=replace(
+            plan.setup, charge_w=max(200, charge[i]),
+            windows=tuple(replace(w, watts=part[i]) for w, part in zip(plan.windows, watts) if part[i])))
+        for i in range(len(inverters))]
+
+
 def _power(watts: float) -> str:
     return f"{watts / 1000:.1f}".rstrip("0").rstrip(".") + " kW"
 
@@ -277,6 +328,20 @@ def wanted(plan: Plan, now: Current, limit_w: Optional[int], may_raise_export: b
             add("export", f"Never send more than {_power(limit)} to the grid. That is your sanctioned load.",
                 {key: limit}, by="site")
     return out
+
+
+def text_for_all(group: str, plan: Plan, inverters: List[Current], limit_w: Optional[int]) -> Optional[str]:
+    """The words for a change that several inverters do together, with the power of all of them."""
+    if group in ("windows", "schedule"):
+        keep = (f" Keep {plan.reserve}% of the battery for an outage, and less as the night passes."
+                if group == "schedule" else "")
+        return _windows_text(list(plan.windows)) + keep
+    if group == "charge_power":
+        return f"Charge the battery with at most {_power(plan.setup.charge_w)}, all inverters together."
+    if group == "export" and limit_w:
+        limit = min(limit_w, sum(c.inverter_w for c in inverters))
+        return f"Never send more than {_power(limit)} to the grid, all inverters together. That is your sanctioned load."
+    return None
 
 
 def _windows_text(windows: List[Window]) -> str:

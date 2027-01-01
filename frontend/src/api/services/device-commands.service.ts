@@ -83,6 +83,18 @@ export type GoalId = 'self' | 'sell' | 'care';
 /** What a person asks for just for today */
 export type TodayId = 'full' | 'nogrid' | 'away' | 'pause' | 'safe';
 
+export interface InverterName {
+  id: string;
+  name: string;
+  serial_number: string;
+}
+
+/** What is sent to one inverter of a plan, and the values before it */
+export interface InverterPart {
+  changes: Record<string, any>;
+  previous: Record<string, any>;
+}
+
 export interface GoalState {
   goal: GoalId | null;
   save_for_peak: boolean;
@@ -101,6 +113,10 @@ export interface GoalState {
   /** The days of suggestions and the test are done, so a person may switch that on */
   can_automate?: boolean;
   today?: TodayId | null;
+  /** Set when this inverter shares its battery: all of them have one goal and one plan */
+  shared?: { inverters: InverterName[]; battery_kwh: number | null } | null;
+  /** Other inverters of the site that may be on the same battery */
+  could_share?: InverterName[];
 }
 
 /** What is stored of a plan: hourly averages from 06:00, null for hours before the plan */
@@ -221,7 +237,9 @@ export interface GoalPlan {
   usual: { weekday: string; by_weekday: boolean; load_kw: number[] };
   why: string[];
   notes: string[];
-  changes: { group: string; text: string; by: 'goal' | 'site'; settings: Record<string, any> }[];
+  changes: { group: string; text: string; by: 'goal' | 'site'; settings: Record<string, any>;
+    /** On a shared battery: what each inverter gets */
+    inverters?: { device_id: string; name: string; settings: Record<string, any> }[] }[];
   /** Groups the goal leaves alone, because a person or the inverter set them */
   fixed: { group: string; keys: string[]; by: 'user' | 'device' }[];
   reason: string;
@@ -376,12 +394,14 @@ class DeviceCommandsService {
     goal: GoalId,
     saveForPeak: boolean,
     settings: Record<string, any>,
-    today?: TodayId
+    today?: TodayId,
+    /** On a shared battery: the settings of every inverter, by id */
+    inverters?: Record<string, Record<string, any>>
   ): Promise<GoalPlan> {
     const response = await apiClient.post<GoalPlan>(`/devices/${deviceId}/goal/preview`, {
       goal,
       save_for_peak: saveForPeak,
-      settings,
+      ...(inverters ? { inverters } : { settings }),
       today,
     });
     return response.data;
@@ -391,18 +411,22 @@ class DeviceCommandsService {
   async approveGoal(
     deviceId: string,
     plan: GoalPlan,
-    changes: Record<string, any>,
-    previous: Record<string, any>
-  ): Promise<UpdateSettingsResponse> {
-    const response = await apiClient.post<UpdateSettingsResponse>(`/devices/${deviceId}/goal/approve`, {
+    /** One part, or on a shared battery the parts of every inverter, by id */
+    send: InverterPart | { inverters: Record<string, InverterPart> }
+  ): Promise<UpdateSettingsResponse & { inverters?: { device_id: string; command_id: string }[] }> {
+    const response = await apiClient.post(`/devices/${deviceId}/goal/approve`, {
       goal: plan.goal,
       save_for_peak: plan.save_for_peak,
-      changes,
-      previous,
+      ...send,
       reason: plan.reason,
       today: plan.today,
     });
     return response.data;
+  }
+
+  /** Say which other inverters are on the battery of this one; none ends the sharing. Sends nothing */
+  async setSharedBattery(deviceId: string, others: string[], kwh: number | null): Promise<void> {
+    await apiClient.put(`/devices/${deviceId}/shared-battery`, { inverters: others, battery_kwh: kwh });
   }
 
   /** Correct the highest demand from a bill; null returns to the measured value */

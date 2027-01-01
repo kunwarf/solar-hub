@@ -28,7 +28,7 @@ def _system_b(hours):
 async def test_solar_inputs_are_added_and_a_poor_day_is_lower():
     sun = _hours(8, lambda day, hour: (400 if day % 4 == 0 else 1000) if 8 <= hour < 16 else 0)
     system_b = _system_b({"load_w": _hours(8, lambda d, h: 500), "pv1_power_w": sun, "pv2_power_w": sun})
-    p = await service.read_profile(system_b, uuid4(), NOW, 5, 24)
+    p = await service.read_profile(system_b, [uuid4()], NOW, 5, 24)
     assert (p.days, p.load[0][12], p.pv[12], p.pv[2]) == (8, .5, 2.0, 0)
     assert p.pv_low[12] == .8
     assert system_b.get_hourly_averages.await_count == 2      # home use and solar
@@ -38,13 +38,23 @@ async def test_solar_inputs_are_added_and_a_poor_day_is_lower():
 async def test_a_stored_solar_total_is_used_instead_of_the_inputs():
     system_b = _system_b({"load_power_w": _hours(4, lambda d, h: 300), "pv_total_w": _hours(4, lambda d, h: 900),
                           "pv1_power_w": _hours(4, lambda d, h: 500)})
-    p = await service.read_profile(system_b, uuid4(), NOW, 5, 24)
+    p = await service.read_profile(system_b, [uuid4()], NOW, 5, 24)
     assert (p.load[2][3], p.pv[3]) == (.3, .9)
 
 
 @pytest.mark.asyncio
+async def test_a_home_on_the_backup_output_counts_in_full():
+    total = {t: w for t, w in _hours(8, lambda d, h: 1400).items() if t.hour != 5}
+    system_b = _system_b({"load_w": _hours(8, lambda d, h: 50), "total_load_w": total})
+    p = await service.read_profile(system_b, [uuid4()], NOW, 5, 24)
+    assert (p.load[0][12], p.load[0][5]) == (1.4, .05)        # an hour without the total keeps the main output
+    asked = [m for call in system_b.get_hourly_averages.await_args_list for m in call.args[1]]
+    assert "total_load_w" in asked
+
+
+@pytest.mark.asyncio
 async def test_a_typical_day_until_there_is_history():
-    p = await service.read_profile(_system_b({"load_w": _hours(2, lambda d, h: 5000)}), uuid4(), NOW, 5, 24)
+    p = await service.read_profile(_system_b({"load_w": _hours(2, lambda d, h: 5000)}), [uuid4()], NOW, 5, 24)
     assert p.days == 0 and sum(p.load[4]) == pytest.approx(24)
 
 
@@ -55,10 +65,10 @@ def _weekend(d, h):
 
 @pytest.mark.asyncio
 async def test_home_use_is_learned_for_each_weekday_after_two_weeks():
-    p = await service.read_profile(_system_b({"load_w": _hours(56, _weekend)}), uuid4(), NOW, 5, 24)
+    p = await service.read_profile(_system_b({"load_w": _hours(56, _weekend)}), [uuid4()], NOW, 5, 24)
     assert p.load[2][12] == .5
     assert (2.0 * 8 + .5 * 2) / 10 <= p.load[6][12] <= 2.0     # eight Sundays outweigh the average
-    p = await service.read_profile(_system_b({"load_w": _hours(10, lambda d, h: _weekend(d + 46, h))}), uuid4(), NOW, 5, 24)
+    p = await service.read_profile(_system_b({"load_w": _hours(10, lambda d, h: _weekend(d + 46, h))}), [uuid4()], NOW, 5, 24)
     assert p.load[2] == p.load[6]
 
 
@@ -175,3 +185,95 @@ async def test_peak_hours_are_those_of_the_tariff():
         return " ".join((await _preview(goal_peak=True, peak=peak))["why"])
     assert "from 19:00, when power costs most" in await why((19, 23))
     assert "power costs most" not in await why(None)
+
+
+# ---- several inverters on one battery
+
+def _three():
+    """The home of 2027-01-01: one inverter shows its load, two do not."""
+    day = lambda a, b=0: _hours(20, lambda d, h: a if 8 <= h < 16 else b)
+    return [
+        {"load_w": day(1), "total_load_w": day(2400, 500), "pv_total_w": day(4400), "grid_w": day(130, 500), "battery_w": day(-2400, -50)},
+        {"load_w": day(5), "total_load_w": day(5), "pv1_power_w": day(1100), "grid_w": day(200, 1000), "battery_w": day(300, 20)},
+        {"load_w": day(0), "total_load_w": day(0), "pv1_power_w": day(260), "grid_w": day(0, 100), "battery_w": day(-70, -40)},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_home_use_that_senergy_does_not_show_comes_from_the_balance():
+    shown, hidden, small = _three()
+    system_b = NS(get_hourly_averages=AsyncMock(side_effect=[shown, hidden, small]))
+    p = await service.read_profile(system_b, [uuid4(), uuid4(), uuid4()], NOW, 5, 24, gs.SENERGY)
+    assert p.load[0][12] == pytest.approx(2.4 + 1.6 + .19)          # shown, and twice sun + grid + battery
+    assert p.load[0][2] == pytest.approx(.5 + 1.02 + .06)
+    assert p.pv[12] == pytest.approx(4.4 + 1.1 + .26)
+    other = await service.read_profile(_system_b(hidden), [uuid4()], NOW, 5, 24, gs.POWDRIVE)
+    assert other.load[0][12] == .005                                # only Senergy is known to hide it
+
+
+def test_only_hours_that_all_inverters_have_are_added():
+    a, b = [(NOW, 1.0), (NOW + timedelta(hours=1), 2.0)], [(NOW, .5)]
+    assert service.added([a, b]) == [(NOW, 1.5)] and service.added([a]) is a
+
+
+def _shared(soc=50, age=30, people=None, settings=None, **kwargs):
+    at = (NOW - timedelta(seconds=age)).isoformat()
+    values = {"hybrid_work_mode": 0, "capacity_of_charger_end_soc_": 100, "capacity_of_discharger_end_eod_": 10,
+              "maximum_feed_in_grid_power": 12000, "grid_charge": 0, "battery_ah_ah_": 600, "grid_tied_stop_discharge_soc": 10,
+              "maximum_grid_charge_power": 3000, "capacity_of_grid_charger_end": 50, "time_based_control_enable": 0,
+              **{f"{k}_{n}": 0 for n in (1, 2, 3) for k in ("charge_frequency", "charge_start_time", "charge_end_time",
+                 "charge_power", "charger_end_soc", "discharge_start_time", "discharge_end_time")}}
+    hours, ids = _three(), [uuid4(), uuid4(), uuid4()]
+    made = [service.Inverter(
+        NS(id=i, name=f"Inverter {n + 1}", serial_number=f"S{n}"),
+        {**values, "max_charge_power": w, **((settings or {}).get(n) or {})},
+        NS(baseline={}, released={}, battery_kwh=30.0), (people or {}).get(n) or {},
+        {"timestamp": at if n != 2 else NOW.isoformat() if age < 600 else at, "battery": {"soc_pct": soc, "voltage_v": 50},
+         "raw": {"rated_power_w": w}}) for n, (i, w) in enumerate(zip(ids, (10000, 4000, 2000)))]
+    first = made[0]
+    system_b = NS(get_hourly_averages=AsyncMock(side_effect=lambda i, metrics, a, b: {
+        k: v for k, v in hours[ids.index(i)].items() if k in metrics}))
+    return ids, service.preview(
+        device=first.device, values=first.values, stored=first.stored, last_writes=first.last_writes,
+        telemetry=first.telemetry, others=made[1:], site=kwargs.pop("site", None) or _site(sanctioned_load_kw=16), site_inverters=4,
+        family=gs.SENERGY, goal=kwargs.pop("goal", "self"), save_for_peak=False, prediction=None, now=NOW, system_b=system_b, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_one_plan_for_the_battery_and_a_part_for_each_inverter():
+    ids, coming = _shared(soc=25)
+    plan = await coming
+    assert plan["expected"]["inverters"] == [str(i) for i in ids]
+    assert (plan["expected"]["battery_kwh"], plan["expected"]["battery_kw"]) == (30, 16)
+    assert plan["expected"]["limit_kw"] == 12                       # three of four parts
+    changes = {c["group"]: c for c in plan["changes"]}
+
+    def of(group, key):
+        return [x["settings"].get(key) for x in changes[group]["inverters"]]
+    levels = of("reserve", "grid_tied_stop_discharge_soc")
+    assert len(levels) == 3 and len(set(levels)) == 1               # one battery, one level
+    watts, times = of("windows", "charge_power_1"), of("windows", "charge_start_time_1")
+    total = plan["expected"]["setup"]["windows"][0][3]
+    assert sum(watts) == total and watts[0] > watts[1] > watts[2] and len(set(times)) <= 1
+    exports = of("export", "maximum_feed_in_grid_power")
+    assert sum(exports) == 12000
+    assert "all inverters together" in changes["export"]["text"]
+    assert any("3 inverters share this battery" in n and "3 of 4" in n for n in plan["notes"])
+
+
+@pytest.mark.asyncio
+async def test_what_a_person_set_on_one_inverter_is_left_alone_on_all():
+    write = {"value": 40, "at": "2027-01-09T00:00:00+00:00", "confirmed": True, "params": {"source": "user"}}
+    _, coming = _shared(soc=60, people={1: {"grid_tied_stop_discharge_soc": write}},
+                        settings={1: {"grid_tied_stop_discharge_soc": 40}})
+    plan = await coming
+    assert [f["group"] for f in plan["fixed"]] == ["reserve"]
+    assert "reserve" not in [c["group"] for c in plan["changes"]]
+    assert min(plan["expected"]["setup"]["keep"]) == 40             # the highest of the three counts
+
+
+@pytest.mark.asyncio
+async def test_no_plan_when_one_inverter_on_the_battery_is_silent():
+    _, coming = _shared(age=3600)
+    with pytest.raises(service.GoalError, match="Inverter 1 has not reported"):
+        await coming
