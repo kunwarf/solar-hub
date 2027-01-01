@@ -24,7 +24,9 @@ MIN_DAYS = 3                # below this a typical day is used
 SUGGESTION_DAYS = 14
 STALE_AFTER = 600           # seconds; the plan needs the battery level of now
 # Load as the dashboards show it, or as Voltronic reports it; solar as a total, or per input.
-LOAD_METRICS = ("load_w", "load_power_w")
+# The later one counts where both are stored. Senergy: load_w is only the main output,
+# total_load_w also has the backup output, where the whole home can be connected.
+LOAD_METRICS = ("load_power_w", "load_w", "total_load_w")
 PV_METRICS = ("pv_total_w", "pv1_power_w", "pv2_power_w", "pv3_power_w", "pv4_power_w")
 TYPICAL_KWH = 24.0          # use per day, until there is history
 
@@ -111,7 +113,9 @@ def home_and_solar(hours: Dict[str, Dict[datetime, float]], zone) -> Tuple[Hours
     def kw(watts: Dict[datetime, float]) -> List[Tuple[datetime, float]]:
         return [(t.astimezone(zone), w / 1000) for t, w in sorted(watts.items())]
 
-    load = next((hours[m] for m in LOAD_METRICS if hours.get(m)), {})
+    load: Dict[datetime, float] = {}
+    for metric in LOAD_METRICS:
+        load.update(hours.get(metric, {}))
     strings: Dict[datetime, float] = {}
     for metric in PV_METRICS[1:]:
         for t, watts in hours.get(metric, {}).items():

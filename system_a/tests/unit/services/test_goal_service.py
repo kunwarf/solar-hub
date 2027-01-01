@@ -43,6 +43,16 @@ async def test_a_stored_solar_total_is_used_instead_of_the_inputs():
 
 
 @pytest.mark.asyncio
+async def test_a_home_on_the_backup_output_counts_in_full():
+    total = {t: w for t, w in _hours(8, lambda d, h: 1400).items() if t.hour != 5}
+    system_b = _system_b({"load_w": _hours(8, lambda d, h: 50), "total_load_w": total})
+    p = await service.read_profile(system_b, uuid4(), NOW, 5, 24)
+    assert (p.load[0][12], p.load[0][5]) == (1.4, .05)        # an hour without the total keeps the main output
+    asked = [m for call in system_b.get_hourly_averages.await_args_list for m in call.args[1]]
+    assert "total_load_w" in asked
+
+
+@pytest.mark.asyncio
 async def test_a_typical_day_until_there_is_history():
     p = await service.read_profile(_system_b({"load_w": _hours(2, lambda d, h: 5000)}), uuid4(), NOW, 5, 24)
     assert p.days == 0 and sum(p.load[4]) == pytest.approx(24)
