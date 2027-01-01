@@ -6,7 +6,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -28,6 +28,9 @@ STALE_AFTER = 600           # seconds; the plan needs the battery level of now
 # total_load_w also has the backup output, where the whole home can be connected.
 LOAD_METRICS = ("load_power_w", "load_w", "total_load_w")
 PV_METRICS = ("pv_total_w", "pv1_power_w", "pv2_power_w", "pv3_power_w", "pv4_power_w")
+# Senergy can run a home without showing it on an output. What came from sun, grid (import positive)
+# and battery (discharge positive) is the use then; on an inverter that shows it, it is within a few %.
+BALANCE_METRICS = ("grid_w", "battery_w")
 TYPICAL_KWH = 24.0          # use per day, until there is history
 
 
@@ -90,26 +93,43 @@ def profile_from(load: List[Tuple[datetime, float]], pv: List[Tuple[datetime, fl
 Hours = List[Tuple[datetime, float]]
 
 
-async def read_history(system_b: SystemBClient, device_id: UUID, now: datetime, load_days: int = LOAD_DAYS,
-                       pv_days: int = PV_DAYS) -> Tuple[Hours, Hours]:
-    """Home use and solar of the past days, as hourly averages in kW and local time."""
+async def read_history(system_b: SystemBClient, device_ids: Sequence[UUID], now: datetime,
+                       family: Optional[str] = None) -> Tuple[Hours, Hours]:
+    """Home use and solar of the past days, as hourly averages in kW and local time, for all these inverters."""
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
-    def averages(metrics: Tuple[str, ...], days: int):
+    def averages(device_id: UUID, metrics: Tuple[str, ...], days: int):
         return system_b.get_hourly_averages(
             device_id, list(metrics), (today - timedelta(days=days)).astimezone(timezone.utc),
             today.astimezone(timezone.utc))
 
+    async def one(device_id: UUID) -> Tuple[Hours, Hours]:
+        if family == gs.SENERGY:
+            hours = await averages(device_id, (*LOAD_METRICS, *BALANCE_METRICS, *PV_METRICS), LOAD_DAYS)
+        else:
+            used, made = await asyncio.gather(
+                averages(device_id, LOAD_METRICS, LOAD_DAYS), averages(device_id, PV_METRICS, PV_DAYS))
+            hours = {**used, **made}
+        load, pv = home_and_solar(hours, now.tzinfo, family)
+        return load, [(t, kw) for t, kw in pv if t >= today - timedelta(days=PV_DAYS)]
+
     try:
-        used, made = await asyncio.gather(averages(LOAD_METRICS, load_days), averages(PV_METRICS, pv_days))
-        hours = {**used, **made}
+        load, pv = zip(*await asyncio.gather(*(one(i) for i in device_ids)))
     except SystemBClientError as e:
-        logger.warning("No history for the goal plan of %s: %s", device_id, e)
-        hours = {}
-    return home_and_solar(hours, now.tzinfo)
+        logger.warning("No history for the goal plan of %s: %s", device_ids[0], e)
+        return [], []
+    return added(load), added(pv)
 
 
-def home_and_solar(hours: Dict[str, Dict[datetime, float]], zone) -> Tuple[Hours, Hours]:
+def added(parts: Sequence[Hours]) -> Hours:
+    """The sum of several inverters, for the hours that all of them have."""
+    if len(parts) == 1:
+        return parts[0]
+    hours = [dict(p) for p in parts]
+    return [(t, sum(h[t] for h in hours)) for t in sorted(hours[0]) if all(t in h for h in hours)]
+
+
+def home_and_solar(hours: Dict[str, Dict[datetime, float]], zone, family: Optional[str] = None) -> Tuple[Hours, Hours]:
     def kw(watts: Dict[datetime, float]) -> List[Tuple[datetime, float]]:
         return [(t.astimezone(zone), w / 1000) for t, w in sorted(watts.items())]
 
@@ -121,25 +141,30 @@ def home_and_solar(hours: Dict[str, Dict[datetime, float]], zone) -> Tuple[Hours
         for t, watts in hours.get(metric, {}).items():
             strings[t] = strings.get(t, 0) + watts
     pv = {**strings, **hours.get(PV_METRICS[0], {})}
+    if family == gs.SENERGY:
+        grid, battery = (hours.get(m, {}) for m in BALANCE_METRICS)
+        for t in grid.keys() & battery.keys():
+            load[t] = max(load.get(t, 0), pv.get(t, 0) + grid[t] + battery[t])
     return kw(load), kw(pv)
 
 
-async def read_profile(system_b: SystemBClient, device_id: UUID, now: datetime, pv_kw: float, kwh: float) -> DayProfile:
-    return profile_from(*await read_history(system_b, device_id, now), pv_kw, kwh)
+async def read_profile(system_b: SystemBClient, device_ids: Sequence[UUID], now: datetime, pv_kw: float, kwh: float,
+                       family: Optional[str] = None) -> DayProfile:
+    return profile_from(*await read_history(system_b, device_ids, now, family), pv_kw, kwh)
 
 
-async def sun_so_far(system_b: SystemBClient, device_id: UUID, now: datetime, expected: List[float]) -> float:
+async def sun_so_far(system_b: SystemBClient, device_ids: Sequence[UUID], now: datetime, expected: List[float]) -> float:
     """What to multiply the rest of today's solar with, from what the panels made so far."""
     if not 8 <= now.hour < 18:
         return 1.0
     hour = now.replace(minute=0, second=0, microsecond=0)
     try:
-        made = await system_b.get_hourly_averages(
-            device_id, list(PV_METRICS), hour.replace(hour=DAY_START).astimezone(timezone.utc),
-            hour.astimezone(timezone.utc))
-        _, pv = home_and_solar(made, now.tzinfo)
+        made = await asyncio.gather(*(system_b.get_hourly_averages(
+            i, list(PV_METRICS), hour.replace(hour=DAY_START).astimezone(timezone.utc),
+            hour.astimezone(timezone.utc)) for i in device_ids))
     except SystemBClientError:
         return 1.0
+    pv = added([home_and_solar(m, now.tzinfo)[1] for m in made])
     return forecast.corrected_by_today(expected, {t.hour: kw for t, kw in pv if t < hour})
 
 
@@ -246,65 +271,108 @@ def _demand(plan, demand: Dict[str, Any], home: Home, share: int, limit_w: Optio
             "limit_kw": round(limit_w * share / 1000, 1) if limit_w else None}
 
 
-async def preview(
-    *, device, site, site_inverters: int, family: str, goal: str, save_for_peak: bool,
-    values: Dict[str, Any], stored, last_writes: Dict[str, Dict[str, Any]],
-    telemetry: Optional[Dict[str, Any]], prediction, system_b: SystemBClient,
-    demand: Optional[Dict[str, Any]] = None, peak: Optional[Tuple[int, int]] = PEAK,
-    today: Optional[str] = None, now: Optional[datetime] = None,
-) -> Dict[str, Any]:
-    """
-    The plan for the rest of today, in words and as settings.  Sends nothing.
-    ``today`` is what a person asked for just for today.  "expected" is for the
-    daily results, not for the page.
-    """
-    now = now or datetime.now(ZoneInfo(site.timezone or "Asia/Karachi"))
-    config, share = site.configuration, max(1, site_inverters)
+@dataclass
+class Inverter:
+    """One inverter, and what is known about it now."""
+    device: Any
+    values: Dict[str, Any]                          # its settings
+    stored: Any                                     # InverterGoalModel, or None
+    last_writes: Dict[str, Dict[str, Any]]
+    telemetry: Optional[Dict[str, Any]]
 
+
+def name_of(device) -> str:
+    return getattr(device, "name", None) or device.serial_number
+
+
+def _battery_now(telemetry: Optional[Dict[str, Any]], now: datetime, who: str) -> Tuple[float, float]:
+    """Level in % and voltage."""
     battery, raw = (telemetry or {}).get("battery") or {}, (telemetry or {}).get("raw") or {}
     try:
         age = (now - datetime.fromisoformat(telemetry["timestamp"])).total_seconds()
     except (TypeError, KeyError, ValueError):
         age = None
     if age is None or age > STALE_AFTER:
-        raise GoalError("The inverter has not reported for more than 10 minutes. A plan needs its battery level.")
+        raise GoalError(f"{who} has not reported for more than 10 minutes. A plan needs its battery level.")
     soc = float(battery.get("soc_pct") or raw.get("battery_capacity_pct") or 0)
     if soc <= 0:
-        raise GoalError("The inverter does not report a battery level, so no plan can be made.")
+        raise GoalError(f"{who} does not report a battery level, so no plan can be made.")
     volts = float(battery.get("voltage_v") or 0)
-    if volts < 10:
-        volts = 51.2
+    return soc, volts if volts >= 10 else 51.2
 
-    inverter_kw = float(config.inverter_capacity_kw) if config else 0
-    rated = float(raw.get("rated_power_w") or 0) / 1000
-    inverter_kw = inverter_kw or rated or 5.0
-    current = gs.Current(
-        family, values, volts, int(inverter_kw * 1000), dict(stored.baseline) if stored else {})
-    amp_hours = current.number({gs.SENERGY: "battery_ah_ah_", gs.POWDRIVE: "battery_capacity_ah"}.get(family, ""), 0)
-    battery_kwh = (float(config.battery_capacity_kwh) / share if config and config.battery_capacity_kwh
-                   else amp_hours * volts / 1000)
+
+async def preview(
+    *, device, site, site_inverters: int, family: str, goal: str, save_for_peak: bool,
+    values: Dict[str, Any], stored, last_writes: Dict[str, Dict[str, Any]],
+    telemetry: Optional[Dict[str, Any]], prediction, system_b: SystemBClient,
+    demand: Optional[Dict[str, Any]] = None, peak: Optional[Tuple[int, int]] = PEAK,
+    today: Optional[str] = None, now: Optional[datetime] = None,
+    others: Sequence[Inverter] = (), several_batteries: bool = False,
+) -> Dict[str, Any]:
+    """
+    The plan for the rest of today, in words and as settings.  Sends nothing.
+    ``today`` is what a person asked for just for today.  "expected" is for the
+    daily results, not for the page.
+
+    ``others`` share the battery of this inverter: they get one plan, and each
+    its part of it.  ``several_batteries``: the site has more than one battery,
+    so its stored size says nothing about a single one.
+    """
+    now = now or datetime.now(ZoneInfo(site.timezone or "Asia/Karachi"))
+    inverters = [Inverter(device, values, stored, last_writes, telemetry), *others]
+    n = len(inverters)
+    # Parts of the site: this plan gets one of ``share``
+    config, share = site.configuration, max(1, site_inverters) / n if n > 1 else max(1, site_inverters)
+
+    batteries = [_battery_now(x.telemetry, now, name_of(x.device) if n > 1 else "The inverter") for x in inverters]
+    soc = min(level for level, _ in batteries)
+
+    def power(x: Inverter) -> float:
+        config_kw = float(config.inverter_capacity_kw) if config else 0
+        rated = float(((x.telemetry or {}).get("raw") or {}).get("rated_power_w") or 0) / 1000
+        return (rated or config_kw / max(1, site_inverters) if n > 1 else config_kw or rated) or 5.0
+
+    each = [gs.Current(family, x.values, volts, int(power(x) * 1000), dict(x.stored.baseline) if x.stored else {})
+            for x, (_, volts) in zip(inverters, batteries)]
+    inverter_kw = sum(c.inverter_w for c in each) / 1000
+    amp_hours = each[0].number({gs.SENERGY: "battery_ah_ah_", gs.POWDRIVE: "battery_capacity_ah"}.get(family, ""), 0)
+    of_site = float(config.battery_capacity_kwh) / share if config and config.battery_capacity_kwh else 0
+    from_setting = amp_hours * each[0].volts / 1000
+    if n > 1:
+        battery_kwh = float(stored.battery_kwh or 0)
+    else:
+        battery_kwh = from_setting or of_site if several_batteries else of_site or from_setting
     if battery_kwh < .5:
         raise GoalError("The battery size is not known. Add it to the site, then look at the plan again.")
 
-    fixed = gs.fixed_groups(family, values, last_writes, dict(stored.released) if stored else {})
-    current.fixed = set(fixed)
+    # What a person set on one of them stays, and that part is left alone on all
+    fixed: Dict[str, List[Dict[str, Any]]] = {}
+    for x in inverters:
+        for group, items in gs.fixed_groups(
+                family, x.values, x.last_writes, dict(x.stored.released) if x.stored else {}).items():
+            known = fixed.setdefault(group, [])
+            known += [i for i in items if i["key"] not in [k["key"] for k in known]]
+    for c in each:
+        c.fixed = set(fixed)
+    sells_now, export_now = any(c.sells_now for c in each), sum(c.export_w for c in each) / 1000
     limit_w = (int(float(config.sanctioned_load_kw) * 1000 / share) if config and config.sanctioned_load_kw else None)
     limit_kw = limit_w / 1000 if limit_w else inverter_kw
     net_metering = bool(config and config.net_metering_enabled)
     if family == gs.VOLTRONIC:
         export_kw = 0.0
-    elif "export" in fixed or not (goal == "sell" or current.sells_now):
-        export_kw = min(current.export_w / 1000, limit_kw) if current.sells_now else 0.0
+    elif "export" in fixed or not (goal == "sell" or sells_now):
+        export_kw = min(export_now, limit_kw) if sells_now else 0.0
     elif goal == "sell" or net_metering:
         export_kw = min(limit_kw, inverter_kw)
     else:
-        export_kw = min(current.export_w / 1000, limit_kw)
+        export_kw = min(export_now, limit_kw)
 
+    ids = [x.device.id for x in inverters]
     profile = await read_profile(
-        system_b, device.id, now, float(config.system_capacity_kw) / share if config else inverter_kw,
-        TYPICAL_KWH / share)
+        system_b, ids, now, float(config.system_capacity_kw) / share if config else inverter_kw,
+        TYPICAL_KWH / share, family)
 
-    sunny = await sun_so_far(system_b, device.id, now, profile.pv)
+    sunny = await sun_so_far(system_b, ids, now, profile.pv)
 
     start = now.hour + now.minute // 15 * .25
     if start < DAY_START:
@@ -323,18 +391,36 @@ async def preview(
         else float(config.minimum_demand_pct) / 100,
         peak=peak, spare=profile.spare,
     )
-    plan = await asyncio.to_thread(make_plan, home, goal, save_for_peak, current.limits(start), today)
+    plan = await asyncio.to_thread(make_plan, home, goal, save_for_peak, gs.together(each, start), today)
 
-    # What has to change on the inverter.
+    # What has to change on each inverter.
+    may_raise = net_metering or goal == "sell"
+    limits = [limit_w] if n == 1 or limit_w is None else gs.split(limit_w, [c.inverter_w for c in each])
+    limits += [None] * (n - len(limits))
+    wanted = [gs.wanted(part, c, limit, may_raise) for part, c, limit in zip(gs.parts_of(plan, each), each, limits)]
     changes, unread = [], []
-    for item in gs.wanted(plan, current, limit_w, net_metering or goal == "sell"):
-        if any(k not in values for k in item["settings"]):
-            unread.append(item["text"])      # settings of a group belong together: all or none
-            continue
-        settings = {k: v for k, v in item["settings"].items() if not gs.same(values[k], v)}
-        mine = all(((last_writes.get(k) or {}).get("params") or {}).get("goal") == GOALS[goal] for k in settings)
-        if settings and not (mine and all(gs.close(k, values[k], v) for k, v in settings.items())):
-            changes.append({**item, "settings": settings})
+    for group in dict.fromkeys(item["group"] for items in wanted for item in items):
+        todo, text, by, known = {}, None, None, True
+        for x, items in zip(inverters, wanted):
+            item = next((i for i in items if i["group"] == group), None)
+            if item is None:
+                continue
+            text, by = text or item["text"], item["by"]
+            if any(k not in x.values for k in item["settings"]):
+                known = False                # settings of a group belong together: all or none
+                continue
+            settings = {k: v for k, v in item["settings"].items() if not gs.same(x.values[k], v)}
+            mine = all(((x.last_writes.get(k) or {}).get("params") or {}).get("goal") == GOALS[goal] for k in settings)
+            if settings and not (mine and all(gs.close(k, x.values[k], v) for k, v in settings.items())):
+                todo[x.device.id] = settings
+        if n > 1:
+            text = gs.text_for_all(group, plan, each, limit_w) or text
+        if not known:
+            unread.append(text)
+        elif todo:
+            changes.append({"group": group, "text": text, "by": by, "settings": todo.get(device.id, {}), **({
+                "inverters": [{"device_id": str(x.device.id), "name": name_of(x.device), "settings": todo[x.device.id]}
+                              for x in inverters if x.device.id in todo]} if n > 1 else {})})
 
     hours_left, worst_at = plan.weakest
     fails = "now" if worst_at <= start else f"around {clock(worst_at)}"
@@ -369,12 +455,16 @@ async def preview(
     if family == gs.VOLTRONIC:
         notes.append("This inverter has no schedule of its own. Charging from the grid at set times and keeping "
                      "battery for an outage come with automatic planning, which runs from our server.")
-    elif not current.can_schedule:
+    elif not all(c.can_schedule for c in each):
         notes.append("The battery is controlled by voltage, not by percentage. The plan cannot set a level to keep "
                      "until “Battery is controlled by” is set to Capacity.")
     if unread:
         notes.append("Not all settings could be read, so these parts are left out: " + " ".join(unread))
-    if share > 1:
+    if n > 1:
+        notes.append(f"{n} inverters share this battery, so they get one plan. " + (
+            f"It uses {n} of {site_inverters} equal parts of the sanctioned load." if share > 1 else
+            "Each does a part of it."))
+    elif share > 1:
         notes.append(f"This site has {share} inverters. Each plan uses an equal share of the sanctioned load.")
 
     battery_now = f"Battery {soc:.0f}%"
@@ -383,7 +473,8 @@ async def preview(
     sun_kwh = sum(home.pv[i] for i in range(plan.day.begin, min(SLOTS, 96))) * .25
     return {
         "goal": goal, "goal_name": GOALS[goal], "save_for_peak": save_for_peak, "today": today,
-        "expected": {**_expected(plan, home, share), "models": profile.models, "spare": profile.spare},
+        "expected": {**_expected(plan, home, share), "models": profile.models, "spare": profile.spare,
+                     "inverters": [str(i) for i in ids], "battery_set": stored.battery_kwh if n > 1 else None},
         "planned_at": now.isoformat(), "level": level, "headline": headline,
         "battery_soc": soc, "now_lasts": _lasts(plan.hours_now),
         "weakest_at": None if hours_left >= FOREVER else clock(worst_at),

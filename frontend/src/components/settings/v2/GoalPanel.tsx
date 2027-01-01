@@ -6,15 +6,16 @@
  */
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
+import { useQueries, useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { BatteryCharging, Check, PlugZap, ShieldAlert, ShieldCheck, Sun, Upload, ZapOff, type LucideIcon } from "lucide-react";
 import { deviceCommandsService } from "@/api";
 import type { GoalId, GoalPlan, TodayId } from "@/api/services/device-commands.service";
-import type { UseDeviceSettingsV2Return } from "@/hooks/useDeviceSettingsV2";
+import { SettingsUpdateError, type UseDeviceSettingsV2Return } from "@/hooks/useDeviceSettingsV2";
 import type { DeviceProfile } from "./profiles/types";
 import { Button, UnreadNotice } from "./primitives";
 import { AutomaticPlanning, JustForToday, TODAY } from "./Automation";
+import { SharedBattery } from "./SharedBattery";
 import { ReviewDialog } from "./ReviewDialog";
 import { HighestDemand, UsualDay } from "./PlanBackground";
 import { describeFailure } from "./describeFailure";
@@ -74,15 +75,37 @@ export function GoalPanel({
   );
   const complete = tried && Object.keys(current).length > 0;
 
+  // The other inverters on the same battery: the plan is for all of them.
+  const shared = state.data?.shared ?? null;
+  const others = (shared?.inverters ?? []).filter((i) => i.id !== deviceId);
+  const held = useQueries({
+    queries: others.map((i) => ({
+      queryKey: ["inverter-goal-settings", i.id],
+      queryFn: () => readAll(i.id, i.name, keys),
+      enabled: !!open && keys.length > 0,
+      staleTime: 5 * 60_000,
+      retry: false,
+      refetchOnWindowFocus: false,
+    })),
+  });
+  const waiting = held.find((h) => h.isFetching);
+  const silent = held.find((h) => h.isError && !h.isFetching);
+  const allRead = held.every((h) => h.data);
+  const valuesOf = (id: string): Record<string, any> =>
+    id === deviceId ? hook.settings : held[others.findIndex((i) => i.id === id)]?.data?.values ?? {};
+  const inverters = shared && allRead
+    ? Object.fromEntries(shared.inverters.map((i) => [i.id, i.id === deviceId ? current : valuesOf(i.id)]))
+    : undefined;
+
   useEffect(() => {
     if (open) void hook.fetch(keys);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
   const plan = useQuery({
-    queryKey: ["inverter-goal-plan", deviceId, open, current],
-    queryFn: () => deviceCommandsService.previewGoal(deviceId, open!.goal, open!.peak, current, open!.today),
-    enabled: !!open && complete && !reading && !sending,
+    queryKey: ["inverter-goal-plan", deviceId, open, inverters ?? current, shared?.battery_kwh],
+    queryFn: () => deviceCommandsService.previewGoal(deviceId, open!.goal, open!.peak, current, open!.today, inverters),
+    enabled: !!open && complete && !reading && !sending && allRead && !waiting,
     retry: false,
     refetchOnWindowFocus: false,
   });
@@ -96,19 +119,50 @@ export function GoalPanel({
   const lookAt = (id: TodayId) => active && setOpen({ goal: active, peak: state.data.save_for_peak, today: id });
 
   const p = open ? plan.data : undefined;
-  const { toSend, held } = sendable(p?.changes ?? [], hook.lockedKeys);
+  const locked = new Set([...hook.lockedKeys, ...held.flatMap((h) => h.data?.locked ?? [])]);
+  const { toSend, held: heldBack } = sendable(p?.changes ?? [], locked, shared ? deviceId : undefined);
+  const parts = Object.entries(toSend).map(([id, changes]) => ({
+    id,
+    name: shared?.inverters.find((i) => i.id === id)?.name ?? "",
+    changes,
+    saved: valuesOf(id),
+  }));
+  const count = parts.reduce((n, part) => n + Object.keys(part.changes).length, 0);
+  const plural = shared ? "inverters" : "inverter";
 
   const approve = async (shown: GoalPlan) => {
     setApproving(false);
     setSending(true);
-    const previous = Object.fromEntries(Object.keys(toSend).map((k) => [k, hook.settings[k]]));
+    const withPrevious = (changes: Record<string, any>, saved: Record<string, any>) => ({
+      changes,
+      previous: Object.fromEntries(Object.keys(changes).map((k) => [k, saved[k]])),
+    });
     try {
-      await hook.update(toSend, () => deviceCommandsService.approveGoal(deviceId, shown, toSend, previous));
+      if (shared) {
+        const sent = await deviceCommandsService.approveGoal(deviceId, shown, {
+          inverters: Object.fromEntries(
+            shared.inverters.map((i) => [i.id, withPrevious(toSend[i.id] ?? {}, valuesOf(i.id))])),
+        });
+        const failed = (await Promise.all((sent.inverters ?? []).map(async (part) => {
+          const name = shared.inverters.find((i) => i.id === part.device_id)?.name ?? "";
+          const problem = await savedOrWhy(part.device_id, part.command_id, profile);
+          return problem && `${name}\n${problem}`;
+        }))).filter(Boolean);
+        // What they hold now, also after a part of it failed
+        await Promise.all([
+          ...(toSend[deviceId] ? [hook.fetch(Object.keys(toSend[deviceId]), { forceRefresh: true })] : []),
+          ...others.map((i, n) => toSend[i.id] && held[n].refetch()),
+        ]);
+        if (failed.length) throw new Error(failed.join("\n\n"));
+      } else {
+        await hook.update(toSend[""], () =>
+          deviceCommandsService.approveGoal(deviceId, shown, withPrevious(toSend[""], hook.settings)));
+      }
       if (shown.today) setOpen(null);
-      toast.success("The plan is on the inverter", { description: `${settings(Object.keys(toSend).length)} saved and checked.` });
+      toast.success(`The plan is on the ${plural}`, { description: `${settings(count)} saved and checked.` });
     } catch (e) {
       toast.error("Not everything was saved", {
-        description: <span className="whitespace-pre-line">{describeFailure(e, profile)}</span>,
+        description: <span className="whitespace-pre-line">{refusal(e) ?? describeFailure(e, profile)}</span>,
         duration: 15_000,
       });
     } finally {
@@ -153,6 +207,15 @@ export function GoalPanel({
     );
   };
 
+  const share = (ids: string[], kwh: number | null) => {
+    setOpen(null);
+    void change(
+      () => deviceCommandsService.setSharedBattery(deviceId, ids, kwh),
+      ids.length ? "These inverters are planned together now" : "This inverter has its own battery again",
+      "Nothing was sent to the inverters.",
+    );
+  };
+
   const release = async (group: string) => {
     try {
       await deviceCommandsService.releaseToGoal(deviceId, group);
@@ -166,6 +229,11 @@ export function GoalPanel({
     await deviceCommandsService.correctHighestDemand(deviceId, cycleStart, kw);
     await plan.refetch();
   };
+
+  // For a goal that needs nothing sent, or may not send yet
+  const makeMineButton = open && !open.today && (active !== open.goal || state.data.save_for_peak !== open.peak) && (
+    <Button onClick={() => void makeMine(open)} pending={sending}>Make this my goal</Button>
+  );
 
   return (
     <section
@@ -185,6 +253,8 @@ export function GoalPanel({
           See the daily results
         </Link>
       </p>
+
+      <SharedBattery deviceId={deviceId} state={state.data} readOnly={readOnly} busy={sending} onChange={share} />
 
       <div className="grid gap-2 md:grid-cols-3">
         {goals.map((id) => {
@@ -247,8 +317,13 @@ export function GoalPanel({
         </label>
       )}
 
-      {open && (sending || plan.isFetching || reading) && !p ? (
+      {open && (sending || plan.isFetching || reading || waiting) && !p ? (
         <UnreadNotice loading onRetry={() => undefined} />
+      ) : open && silent ? (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-3 text-[13.5px]">
+          <p>{(silent.error as Error).message} The plan needs all inverters on this battery.</p>
+          <Button variant="outline" onClick={() => void silent.refetch()}>Try again</Button>
+        </div>
       ) : open && !complete ? (
         <UnreadNotice loading={false} onRetry={() => void hook.fetch(keys)} />
       ) : open && plan.isError ? (
@@ -262,7 +337,8 @@ export function GoalPanel({
             plan={p}
             profile={profile}
             saved={hook.settings}
-            locked={hook.lockedKeys}
+            savedOf={shared ? valuesOf : undefined}
+            locked={locked}
             readOnly={readOnly}
             onRelease={release}
             onCorrect={correct}
@@ -272,14 +348,17 @@ export function GoalPanel({
                 <p>
                   This plan is a suggestion only. Sending it opens after a supervised test on an inverter of this type.
                 </p>
-                {(active !== open.goal || state.data.save_for_peak !== open.peak) && (
-                  <Button onClick={() => void makeMine(open)} pending={sending}>Make this my goal</Button>
-                )}
+                {makeMineButton}
               </div>
-            ) : Object.keys(toSend).length === 0 ? (
-              <p className="rounded-xl bg-zinc-100 dark:bg-zinc-800 px-4 py-3 text-[13.5px]">
-                {held.length ? "The rest of this plan cannot be sent yet." : open.today ? "The inverter already does this. Nothing needs to be sent." : "The inverter already holds this plan. Nothing needs to be sent."}
-              </p>
+            ) : count === 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-zinc-100 dark:bg-zinc-800 px-4 py-3 text-[13.5px]">
+                <p>
+                  {heldBack.length
+                    ? "The rest of this plan cannot be sent yet."
+                    : `${shared ? "The inverters already" : "The inverter already"} ${open.today ? (shared ? "do" : "does") + " this" : (shared ? "hold" : "holds") + " this plan"}. Nothing needs to be sent.`}
+                </p>
+                {makeMineButton}
+              </div>
             ) : (
               <div className="flex flex-wrap items-center gap-3">
                 <Button onClick={() => setApproving(true)} pending={sending}>
@@ -314,8 +393,9 @@ export function GoalPanel({
       {approving && p && (
         <ReviewDialog
           profile={profile}
-          changes={toSend}
+          changes={parts[0]?.changes ?? {}}
           saved={hook.settings}
+          inverters={shared ? parts : undefined}
           intro={p.today ? `Just for today: ${TODAY[p.today]}. It ends by itself at 06:00.` : `Goal: ${p.goal_name}.`}
           onCancel={() => setApproving(false)}
           onConfirm={() => void approve(p)}
@@ -325,27 +405,62 @@ export function GoalPanel({
   );
 }
 
-/**
- * Settings that belong together are sent together or not at all: grid charging
- * without its times would charge around the clock.
- */
-export function sendable(changes: GoalPlan["changes"], locked: Set<string>) {
-  const isHeld = (c: GoalPlan["changes"][number]) => Object.keys(c.settings).some((k) => locked.has(k));
+/** The settings of another inverter, read from it now. */
+async function readAll(id: string, name: string, keys: string[]) {
+  const { command_id } = await deviceCommandsService.querySettings(id, keys);
+  const status = await deviceCommandsService.waitForCommand(id, command_id, 90_000, 2_000).catch(() => null);
+  if (status?.status !== "completed" || !status.result?.settings) throw new Error(`${name} did not answer.`);
   return {
-    toSend: Object.assign({}, ...changes.filter((c) => !isHeld(c)).map((c) => c.settings)) as Record<string, any>,
-    held: changes.filter(isHeld).map((c) => c.group),
+    values: status.result.settings as Record<string, any>,
+    locked: Object.keys(status.result.read_only ?? {}),
   };
 }
 
-function planError(e: unknown, otherwise = "The plan could not be made."): string {
+/** Wait for a save. Null when everything was saved, else what was not. */
+async function savedOrWhy(id: string, commandId: string, profile: DeviceProfile): Promise<string | null> {
+  try {
+    const status = await deviceCommandsService.waitForCommand(id, commandId, 90_000, 2_000);
+    return status.status === "completed"
+      ? null
+      : describeFailure(new SettingsUpdateError(status.error || "Not saved", status.result?.results ?? {}), profile);
+  } catch (e) {
+    return describeFailure(e, profile);
+  }
+}
+
+/**
+ * Settings that belong together are sent together or not at all: grid charging
+ * without its times would charge around the clock.  The result is by inverter;
+ * a single one has the id "".  On a shared battery a part is held back on all
+ * when it is on one.
+ */
+export function sendable(changes: GoalPlan["changes"], locked: Set<string>, ownId = "") {
+  const each = (c: GoalPlan["changes"][number]) =>
+    c.inverters ?? [{ device_id: ownId, name: "", settings: c.settings }];
+  const isHeld = (c: GoalPlan["changes"][number]) =>
+    each(c).some((i) => Object.keys(i.settings).some((k) => locked.has(k)));
+  const toSend: Record<string, Record<string, any>> = {};
+  for (const c of changes.filter((c) => !isHeld(c))) {
+    for (const i of each(c)) toSend[i.device_id] = { ...toSend[i.device_id], ...i.settings };
+  }
+  return { toSend, held: changes.filter(isHeld).map((c) => c.group) };
+}
+
+/** What the server answered when it refused, if it did. */
+function refusal(e: unknown): string | undefined {
   const detail = (e as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
-  return typeof detail === "string" ? detail : otherwise;
+  return typeof detail === "string" ? detail : undefined;
+}
+
+function planError(e: unknown, otherwise = "The plan could not be made."): string {
+  return refusal(e) ?? otherwise;
 }
 
 function PlanView({
   plan,
   profile,
   saved,
+  savedOf,
   locked,
   readOnly,
   onRelease,
@@ -355,6 +470,8 @@ function PlanView({
   plan: GoalPlan;
   profile: DeviceProfile;
   saved: Record<string, any>;
+  /** On a shared battery: what each inverter holds */
+  savedOf?: (id: string) => Record<string, any>;
   locked: Set<string>;
   readOnly?: boolean;
   onRelease: (group: string) => void;
@@ -436,35 +553,42 @@ function PlanView({
 
       {plan.changes.length > 0 && (
         <div>
-          <h4 className="text-[14px] font-semibold">What this changes on the inverter</h4>
+          <h4 className="text-[14px] font-semibold">What this changes on the {savedOf ? "inverters" : "inverter"}</h4>
           <ul className="mt-2 flex flex-col gap-2">
             {plan.changes.map((c) => {
-              const keys = Object.keys(c.settings);
+              const each = c.inverters?.map((i) => ({ ...i, saved: savedOf?.(i.device_id) ?? {} }))
+                ?? [{ device_id: "", name: "", settings: c.settings, saved }];
+              const all = each.flatMap((i) => Object.keys(i.settings));
               return (
                 <li key={c.group} className="text-[13.5px]">
                   <p>{c.text}</p>
-                  {keys.some((k) => locked.has(k)) && (
+                  {all.some((k) => locked.has(k)) && (
                     <p className="text-[13px] text-amber-700 dark:text-amber-400">
                       Not sent yet. It needs a setting that is first tested on a real inverter.
                     </p>
                   )}
                   <details className="mt-0.5">
                     <summary className={`cursor-pointer text-[13px] ${MUTED}`}>
-                      {settings(keys.length)}, set by {c.by === "site" ? "your sanctioned load" : `“${plan.goal_name}”`}
+                      {settings(all.length)}{c.inverters ? ` on ${each.length} inverter${each.length === 1 ? "" : "s"}` : ""}, set by {c.by === "site" ? "your sanctioned load" : `“${plan.goal_name}”`}
                     </summary>
-                    <ul className="mt-1 divide-y divide-zinc-100 dark:divide-zinc-800">
-                      {keys.map((k) => {
-                        const field = findField(profile, k)?.field;
-                        return (
-                          <li key={k} className="py-1.5 flex flex-wrap justify-between gap-x-3 text-[13px]">
-                            <span>{label(k)}</span>
-                            <span className="tabular-nums">
-                              {formatValue(field, saved[k])} → <strong>{formatValue(field, c.settings[k])}</strong>
-                            </span>
-                          </li>
-                        );
-                      })}
-                    </ul>
+                    {each.map((i) => (
+                      <div key={i.device_id}>
+                        {i.name && <p className="mt-2 text-[13px] font-semibold">{i.name}</p>}
+                        <ul className="mt-1 divide-y divide-zinc-100 dark:divide-zinc-800">
+                          {Object.keys(i.settings).map((k) => {
+                            const field = findField(profile, k)?.field;
+                            return (
+                              <li key={k} className="py-1.5 flex flex-wrap justify-between gap-x-3 text-[13px]">
+                                <span>{label(k)}</span>
+                                <span className="tabular-nums">
+                                  {formatValue(field, i.saved[k])} → <strong>{formatValue(field, i.settings[k])}</strong>
+                                </span>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
+                    ))}
                   </details>
                 </li>
               );

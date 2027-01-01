@@ -22,6 +22,19 @@ class SQLAlchemyInverterGoalRepository:
     def add(self, row: InverterGoalModel | GoalDayModel) -> None:
         self._session.add(row)
 
+    async def others(self, device_id: UUID) -> List[InverterGoalModel]:
+        """The inverters that are planned together with this one, because they share its battery."""
+        site = select(DeviceModel.site_id).where(DeviceModel.id == device_id).scalar_subquery()
+        return list(await self._session.scalars(
+            select(InverterGoalModel).join(DeviceModel, DeviceModel.id == InverterGoalModel.device_id)
+            .where(InverterGoalModel.shares_with == device_id, DeviceModel.site_id == site)
+            .order_by(InverterGoalModel.device_id)))
+
+    async def has_shared_battery(self, site_id: UUID) -> bool:
+        return await self._session.scalar(
+            select(InverterGoalModel.device_id).join(DeviceModel, DeviceModel.id == InverterGoalModel.device_id)
+            .where(InverterGoalModel.shares_with.is_not(None), DeviceModel.site_id == site_id).limit(1)) is not None
+
     async def inverters(self) -> List[UUID]:
         """Every inverter in use."""
         return list(await self._session.scalars(

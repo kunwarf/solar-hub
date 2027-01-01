@@ -148,7 +148,7 @@ export function AutomaticPlanning({
             <AlertDialogHeader>
               <AlertDialogTitle>Let it run automatically?</AlertDialogTitle>
               <AlertDialogDescription>
-                The system changes the settings of this inverter by itself, without asking you each day.
+                The system changes the settings of {state.shared ? `all ${state.shared.inverters.length} inverters on this battery` : "this inverter"} by itself, without asking you each day.
               </AlertDialogDescription>
             </AlertDialogHeader>
             <ul className="list-disc pl-5 text-sm flex flex-col gap-1.5">
